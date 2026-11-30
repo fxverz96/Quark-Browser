@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow } = require('electron');
 const path = require('path'), fs = require('fs');
 const { pathToFileURL } = require('url');
 const { ElectronBlocker } = require('@ghostery/adblocker-electron');
@@ -947,7 +947,7 @@ const liveCfg = () => (settings.get().live ||= { sources: [], favs: [], separate
 const liveDir = () => { const d = path.join(app.getPath('userData'), 'live'); fs.mkdirSync(d, { recursive: true }); return d; };
 const liveCache = {};
 const live = { proc: null, sock: null, buf: '', host: null, tabId: 0, rect: null, fs: false, reqId: 0, pend: new Map(), autoPaused: false, timer: null,
-  st: { name: '', playing: false, paused: false, buffering: false, mute: false, volume: 100, error: '' } };
+  st: { name: '', playing: false, paused: false, buffering: false, mute: false, volume: 100, error: '', vw: 0, vh: 0, vf: '', hw: '' } };
 const hash10 = s => crypto.createHash('md5').update(s).digest('hex').slice(0, 10);
 const getTextUA = async (u, ms = 30000) => { const r = await fetch(u, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(ms) }); if (!r.ok) throw new Error('HTTP ' + r.status); const t = await r.text(); if (t.length > 80e6) throw new Error('That list is too large'); return t; };
 
@@ -1048,12 +1048,10 @@ async function liveList(srcId, q = {}) {
 function sendLt(m) { const t = tabs.find(x => x.id === live.tabId); if (t && !t.view.webContents.isDestroyed()) t.view.webContents.send('msg', m); }
 function livePush() { if (live.timer) return; live.timer = setTimeout(() => { live.timer = null; sendLt({ type: 'lt', st: { ...live.st, fs: live.fs } }); }, 120); }
 
-function ensureLiveHost() {
+function ensureLiveHost() { // a bare native window (no web page inside it) that mpv draws into
   if (live.host && !live.host.isDestroyed()) return live.host;
-  live.host = new BrowserWindow({ parent: win, frame: false, show: false, skipTaskbar: true, resizable: false, movable: false, minimizable: false, maximizable: false,
-    fullscreenable: false, backgroundColor: '#000000', webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
-  live.host.setMenu(null);
-  live.host.loadURL('data:text/html,<body style="margin:0;background:#000"></body>');
+  live.host = new BaseWindow({ parent: win, frame: false, show: false, skipTaskbar: true, resizable: false, movable: false, minimizable: false,
+    maximizable: false, fullscreenable: false, backgroundColor: '#000000' });
   live.host.on('closed', () => { live.host = null; });
   return live.host;
 }
@@ -1091,7 +1089,9 @@ function mpvLine(line) {
   if (m.event === 'property-change') {
     if (m.name === 'pause') st.paused = !!m.data; else if (m.name === 'mute') st.mute = !!m.data;
     else if (m.name === 'volume') st.volume = Math.round(m.data || 0); else if (m.name === 'paused-for-cache') st.buffering = !!m.data;
-  } else if (m.event === 'start-file') { st.playing = false; st.buffering = true; st.error = ''; }
+    else if (m.name === 'video-params/w') st.vw = m.data || 0; else if (m.name === 'video-params/h') st.vh = m.data || 0;
+    else if (m.name === 'video-format') st.vf = m.data || ''; else if (m.name === 'hwdec-current') st.hw = m.data || '';
+  } else if (m.event === 'start-file') { st.playing = false; st.buffering = true; st.error = ''; st.vw = st.vh = 0; st.vf = ''; }
   else if (m.event === 'file-loaded') { st.playing = true; st.buffering = false; st.error = ''; }
   else if (m.event === 'end-file') { st.playing = false; st.buffering = false; if (m.reason === 'error') st.error = 'This stream could not be played' + (m.file_error ? ' (' + m.file_error + ')' : ''); }
   else if (m.event === 'client-message' && m.args && m.args[0] === 'quark') { if (m.args[1] === 'fs') liveFs(!live.fs); else if (m.args[1] === 'esc' && live.fs) liveFs(false); }
@@ -1140,7 +1140,7 @@ async function ensureMpv() {
   live.sock.on('close', () => { live.sock = null; });
   live.sock.on('error', () => {});
   let n = 0;
-  for (const p of ['pause', 'mute', 'volume', 'paused-for-cache']) await mpvSend(['observe_property', ++n, p]).catch(() => {});
+  for (const p of ['pause', 'mute', 'volume', 'paused-for-cache', 'video-params/w', 'video-params/h', 'video-format', 'hwdec-current']) await mpvSend(['observe_property', ++n, p]).catch(() => {});
 }
 
 async function livePlay(srcId, key) {
@@ -1402,7 +1402,7 @@ ipcMain.on('cmd', (e, c, a) => {
     case 'google': addGmailFlow(tab()); break;
     case 'pfNew': addDialog('profile'); break;
     case 'checkUpdates': checkUpdates(true); break;
-    case 'ltStage': { const t = tabs.find(x => x.view.webContents.id === e.sender.id); if (t && a && isFinite(a.x + a.y + a.w + a.h)) { live.tabId = t.id; live.rect = { x: +a.x, y: +a.y, w: +a.w, h: +a.h }; placeLive(); } break; }
+    case 'ltStage': { const t = tabs.find(x => x.view.webContents.id === e.sender.id); if (t && a && isFinite(a.x + a.y + a.w + a.h)) { live.tabId = t.id; live.rect = +a.w > 2 && +a.h > 2 ? { x: +a.x, y: +a.y, w: +a.w, h: +a.h } : null; placeLive(); } break; }
     case 'ltCtl': {
       const k = a && a.k;
       if (k === 'pause') mpvSend(['cycle', 'pause']).catch(() => {});
