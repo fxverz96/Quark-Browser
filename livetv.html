@@ -30,10 +30,14 @@ body.player #playView{display:grid}
 #addrow{display:flex;gap:8px;padding:0 16px 6px;align-items:center}
 #addrow input{flex:1}
 #addmsg{padding:0 18px 4px;min-height:0}
-#grid{flex:1;min-height:0;overflow:auto;padding:8px 16px 16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px;align-content:start}
+#grid{flex:1;min-height:0;overflow:auto;padding:8px 16px 16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));grid-auto-rows:max-content;gap:14px;align-content:start}
+#chips{display:flex;gap:8px;padding:2px 16px 8px;flex-wrap:wrap}
+.chip{border-radius:18px;padding:8px 18px;font-weight:600;background:var(--card)}
+.chip.on{background:var(--acc);color:#06201c}
 .card{background:var(--card);border-radius:14px;overflow:hidden;cursor:pointer;position:relative;display:flex;flex-direction:column;transition:transform .12s}
 .card:hover{transform:translateY(-3px);box-shadow:0 8px 22px rgba(0,0,0,.35)}
-.pic{position:relative;aspect-ratio:16/10;background:#0e1118;display:grid;place-items:center;font-size:34px;font-weight:600;color:var(--dim)}
+.pic{position:relative;padding-top:62.5%;background:#0e1118;overflow:hidden;flex:none}
+.pic span{position:absolute;inset:0;display:grid;place-items:center;font-size:34px;font-weight:600;color:var(--dim)}
 .pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .ti{padding:9px 12px 2px;font-weight:600;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.9em}
 .card small{padding:0 12px 10px}
@@ -79,6 +83,7 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0}
   </div>
   <div id="addrow" hidden><input type="text" id="url" placeholder="Paste an M3U playlist, a Stremio manifest link or a stream link, then press Enter" title="Add only sources you have the right to watch" spellcheck="false" autocomplete="off"><button class="go" id="addgo">Add</button></div>
   <small id="addmsg"></small>
+  <div id="chips" hidden></div>
   <div id="grid"></div>
 </section>
 <section id="playView">
@@ -97,7 +102,7 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0}
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-let src = '', st = {}, mpvOk = false, items = [], total = 0, playingK = '', tm = 0, view = 'grid', since = 0;
+let src = '', st = {}, mpvOk = false, items = [], total = 0, playingK = '', tm = 0, view = 'grid', since = 0, feat = [];
 const lsGet = k => { try { return localStorage.getItem(k) || ''; } catch { return ''; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 
@@ -125,9 +130,26 @@ function fillSources(list, keep) {
   if (keep && list.some(s => s.id === keep)) src = keep; else src = (list[0] || {}).id || '';
   $('src').value = src; $('ref').disabled = $('del').disabled = !src;
 }
+function renderChips() {
+  $('chips').hidden = !feat.length || !src;
+  $('chips').innerHTML = feat.map(g => `<button class="chip${g === $('grp').value ? ' on' : ''}" data-g="${esc(g)}">${esc(g)}</button>`).join('');
+}
 function setGroups(groups, cur) {
-  const h = '<option value="">All groups</option><option value="★">★ Favorites</option>' + groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
-  for (const id of ['grp', 'grp2']) { $(id).innerHTML = h; $(id).value = [...$(id).options].some(o => o.value === cur) ? cur : ''; }
+  const ordered = [...feat, ...groups.filter(g => !feat.includes(g))];
+  const o = '<option value="">All groups</option><option value="★">★ Favorites</option>' + ordered.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+  for (const id of ['grp', 'grp2']) { $(id).innerHTML = o; $(id).value = [...$(id).options].some(x => x.value === cur) ? cur : ''; }
+  renderChips();
+}
+function pickGroup(g) { $('grp').value = $('grp2').value = g; lsSet('grp:' + src, g === '' ? '__all' : g); renderChips(); loadList(); }
+async function initSource() { // categories first, "Live Events" is selected by default
+  if (!src) { feat = []; setGroups([], ''); items = []; total = 0; draw(); return; }
+  const r = await hub.data('ltChannels', { src, limit: 0 });
+  if (r.error) { $('grid').innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
+  feat = r.featured || [];
+  const saved = lsGet('grp:' + src);
+  const cur = saved === '__all' ? '' : (saved === '★' || r.groups.includes(saved)) ? saved : (feat[0] || '');
+  setGroups(r.groups, cur);
+  await loadList();
 }
 function draw() {
   const star = c => `<button class="star${c.f ? ' on' : ''}" data-f="${esc(c.k)}" title="Favorite">${c.f ? '★' : '☆'}</button>`;
@@ -140,9 +162,10 @@ function draw() {
 async function loadList(more) {
   if (!src) { items = []; total = 0; draw(); return; }
   const g = $('grp').value;
+  if (!more) $('grid').scrollTop = 0;
   const r = await hub.data('ltChannels', { src, q: $('q').value, group: g === '★' ? '' : g, fav: g === '★', offset: more ? items.length : 0 });
   if (r.error) { $('grid').innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
-  if (!more) { items = []; setGroups(r.groups, g); }
+  if (!more) items = [];
   items = items.concat(r.items); total = r.total; draw();
 }
 function needMpv() {
@@ -169,21 +192,22 @@ async function addSource() {
   const r = await hub.data('ltAdd', { url });
   $('addgo').disabled = false;
   if (r.error) { $('addmsg').className = 'err'; $('addmsg').textContent = '  ' + r.error; return; }
-  const i = await hub.data('ltInit'); fillSources(i.sources, r.id); lsSet('src', src); showAdd(false); $('q').value = $('q2').value = ''; await loadList();
+  const i = await hub.data('ltInit'); fillSources(i.sources, r.id); lsSet('src', src); showAdd(false); $('q').value = $('q2').value = ''; await initSource();
 }
 
 $('add').onclick = () => showAdd($('addrow').hidden);
 $('addgo').onclick = addSource;
 $('url').addEventListener('keydown', e => { if (e.key === 'Enter') addSource(); if (e.key === 'Escape') showAdd(false); });
-$('src').onchange = () => { src = $('src').value; lsSet('src', src); $('q').value = $('q2').value = ''; $('grp').value = $('grp2').value = ''; loadList(); };
-$('ref').onclick = async () => { $('ref').disabled = true; await hub.data('ltRefresh', src); $('ref').disabled = false; loadList(); };
+$('src').onchange = () => { src = $('src').value; lsSet('src', src); $('q').value = $('q2').value = ''; initSource(); };
+$('ref').onclick = async () => { $('ref').disabled = true; await hub.data('ltRefresh', src); $('ref').disabled = false; initSource(); };
 $('del').onclick = async () => {
   if (!src || !confirm('Remove this source?')) return;
   await hub.data('ltRemove', src);
-  const i = await hub.data('ltInit'); fillSources(i.sources); lsSet('src', src); loadList();
+  const i = await hub.data('ltInit'); fillSources(i.sources); lsSet('src', src); initSource();
 };
 for (const id of ['q', 'q2']) $(id).oninput = e => { $('q').value = $('q2').value = e.target.value; clearTimeout(tm); tm = setTimeout(loadList, 250); };
-for (const id of ['grp', 'grp2']) $(id).onchange = e => { $('grp').value = $('grp2').value = e.target.value; loadList(); };
+for (const id of ['grp', 'grp2']) $(id).onchange = e => pickGroup(e.target.value);
+$('chips').addEventListener('click', e => { const c = e.target.closest('[data-g]'); if (c) pickGroup(c.dataset.g); });
 async function onClick(e) {
   if (e.target.id === 'more' || e.target.id === 'more2') return loadList(true);
   const f = e.target.closest('[data-f]');
@@ -205,7 +229,7 @@ $('nopic').onclick = async () => { const k = playingK; $('sep').checked = true; 
   mpvOk = i.mpv; $('sep').checked = i.separate; fillSources(i.sources, lsGet('src')); applyState(i.st);
   $('hint').textContent = 'Pick a channel from the list.';
   if (!i.sources.length) showAdd(true);
-  await loadList();
+  await initSource();
   if (i.st.name && (i.st.playing || i.st.buffering)) setView('player'); else setView('grid');
 })();
 </script></body></html>

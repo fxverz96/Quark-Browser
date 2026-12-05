@@ -1041,7 +1041,11 @@ async function liveList(srcId, q = {}) {
   const all = await liveLoad(src), favs = new Set(liveCfg().favs), qq = String(q.q || '').trim().toLowerCase();
   const groups = [...new Set(all.map(c => c.g).filter(Boolean))].sort();
   const list = all.filter(c => (!qq || c.n.toLowerCase().includes(qq)) && (!q.group || c.g === q.group) && (!q.fav || favs.has(srcId + '|' + c.k)));
-  return { total: list.length, all: all.length, groups, items: list.slice(+q.offset || 0, (+q.offset || 0) + 300).map(c => ({ k: c.k, n: c.n, g: c.g, l: c.l, f: favs.has(srcId + '|' + c.k) })) };
+  const FEAT = [/live\s*event/i, /cricket/i, /football|soccer/i]; // the categories that are shown first (as buttons)
+  const rank = g => { const i = FEAT.findIndex(re => re.test(g)); return i < 0 ? 99 : i; };
+  const featured = groups.filter(g => rank(g) < 99).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  const off = +q.offset || 0, lim = q.limit === 0 ? 0 : (+q.limit || 150);
+  return { total: list.length, all: all.length, groups, featured, items: list.slice(off, off + lim).map(c => ({ k: c.k, n: c.n, g: c.g, l: c.l, f: favs.has(srcId + '|' + c.k) })) };
 }
 
 /* -- mpv player, drawn inside a borderless window that sits exactly over the page's video area -- */
