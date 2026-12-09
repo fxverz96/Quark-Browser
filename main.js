@@ -30,6 +30,7 @@ const ICON = path.join(__dirname, 'icon.ico');
 const PRELOAD = path.join(__dirname, 'preload.js');
 const page = f => pathToFileURL(path.join(__dirname, f)).href;
 const NEWTAB = page('newtab.html');
+const APP_BASE = pathToFileURL(__dirname).href + '/';
 const internal = u => u.startsWith('file://');
 const trusted = e => !!e.senderFrame && e.senderFrame.url.startsWith('file://');
 
@@ -182,8 +183,9 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('before-input-event', onKey);
   win.on('resize', layout);
+  win.on('blur', () => sgHide());
   for (const ev of ['move', 'minimize', 'restore', 'enter-full-screen', 'leave-full-screen']) win.on(ev, () => placeLive());
-  win.webContents.once('did-finish-load', () => newTab());
+  win.webContents.once('did-finish-load', () => { try { if (!restoreSession()) newTab(); } catch { newTab(); } sessionReady = true; saveSession(); });
 }
 
 function layout() {
@@ -201,6 +203,7 @@ function layout() {
 
 function push() {
   if (!win || win.isDestroyed()) return;
+  saveSession();
   const wc = cur(), nav = wc?.navigationHistory, u = wc?.getURL() || '';
   win.webContents.send('state', {
     active, tabs: tabs.map(({ id, title, icon, loading, profile }) => ({ id, title, icon, loading, profile })),
@@ -221,6 +224,8 @@ function newTab(url = NEWTAB, opts = {}) {
   if (profile !== 'default') prefs.partition = 'persist:' + profile;
   const view = new WebContentsView({ webPreferences: prefs });
   const t = { id: nextId++, view, title: 'New Tab', icon: '', loading: false, profile };
+  if (opts.title) t.title = String(opts.title).slice(0, 200);
+  if (/^https?:\/\//.test(opts.icon || '')) t.icon = opts.icon;
   const wc = view.webContents;
   if (profile === 'default') extensions?.addTab(wc, win);
   tabs.push(t);
@@ -240,8 +245,8 @@ function newTab(url = NEWTAB, opts = {}) {
   wc.on('page-favicon-updated', (_, icons) => { t.icon = icons[0] || ''; push(); });
   wc.on('did-start-loading', () => { t.loading = true; push(); });
   wc.on('did-stop-loading', () => { t.loading = false; push(); });
-  wc.on('did-navigate', () => { if (t.id === live.tabId && !wc.getURL().startsWith(LIVE_URL)) liveStop(true); push(); });
-  wc.on('did-navigate-in-page', () => push());
+  wc.on('did-navigate', (_, url) => { noteSearch(url, profile); if (t.id === live.tabId && !wc.getURL().startsWith(LIVE_URL)) liveStop(true); push(); });
+  wc.on('did-navigate-in-page', (_, url, isMain) => { if (isMain) noteSearch(url, profile); push(); });
   const nav = d => {
     if (isAddSession(d.url) && !t.allowAdd) { d.preventDefault(); addGmailFlow(t, d.url, true); return; }
     const g = gate(d.url); if (g !== d.url) { d.preventDefault(); wc.loadURL(g); }
@@ -276,12 +281,14 @@ function newTab(url = NEWTAB, opts = {}) {
     Menu.buildFromTemplate(m).popup();
   });
 
-  wc.loadURL(gate(url));
-  switchTab(t.id);
+  if (opts.defer) { t.pending = url; view.setVisible(false); } // restored tabs load when you open them
+  else { wc.loadURL(gate(url)); switchTab(t.id); }
+  return t.id;
 }
 
 function switchTab(id) {
   active = id;
+  const tp = tab(); if (tp && tp.pending) { const u = tp.pending; tp.pending = ''; tp.view.webContents.loadURL(gate(u)); }
   tabs.forEach(t => t.view.setVisible(t.id === id));
   layout(); push();
   if (cur() && tab().profile === 'default') extensions?.selectTab(cur());
@@ -425,7 +432,7 @@ async function clearData() {
   const r = await dialog.showMessageBox(win, { type: 'question', buttons: ['Clear data', 'Cancel'], defaultId: 1,
     message: `Clear history, cookies and cache for "${name}"?` });
   if (r.response !== 0) return;
-  const h = hist(pid); h.get().length = 0; h.save();
+  const h = hist(pid); h.get().length = 0; h.save(); const sr = searchOf(pid); sr.get().length = 0; sr.save();
   await sesOf(pid).clearStorageData(); await sesOf(pid).clearCache();
 }
 
@@ -550,7 +557,7 @@ async function wipe(o = {}) {
     const ses = sesOf(p.id);
     if (o.cookies) await ses.clearStorageData();
     if (o.cache) await ses.clearCache();
-    if (o.history) { const h = hist(p.id); h.get().length = 0; h.save(); }
+    if (o.history) { const h = hist(p.id); h.get().length = 0; h.save(); const sr = searchOf(p.id); sr.get().length = 0; sr.save(); }
   }
 }
 async function flushAll() { for (const p of profiles()) { try { const ses = sesOf(p.id); await ses.cookies.flushStore(); ses.flushStorageData(); } catch {} } }
@@ -1172,7 +1179,7 @@ function liveStop(kill) {
   if (live.host && !live.host.isDestroyed()) live.host.hide();
   if (kill) push();
 }
-app.on('before-quit', () => liveStop(true));
+app.on('before-quit', () => { saveSessionNow(); liveStop(true); });
 
 function openLiveTv() {
   const t = tabs.find(x => x.view.webContents.getURL().startsWith(LIVE_URL));
@@ -1202,6 +1209,97 @@ async function installMpv(report) {
   fs.copyFileSync(exe, path.join(dir, 'mpv' + EXE));
   const dll = findFile(work, 'd3dcompiler_43.dll'); if (dll) fs.copyFileSync(dll, path.join(dir, 'd3dcompiler_43.dll'));
   fs.rmSync(tmp, { force: true }); fs.rmSync(work, { recursive: true, force: true });
+}
+
+/* ---------- Session restore: reopen the tabs that were open last time ---------- */
+let sessionReady = false, sesTimer = null;
+const sessionFile = () => path.join(app.getPath('userData'), 'session.json');
+const SESSION_SKIP = /^app:(warn|add|exit|profile|dl|ytdl|sugg)\.html/;
+function sessionTabs() {
+  const list = []; let act = -1;
+  for (const t of tabs) {
+    const wc = t.view.webContents;
+    const raw = t.pending || (wc.isDestroyed() ? '' : wc.getURL());
+    if (!raw || /^(about:|chrome-error:|devtools:|data:)/.test(raw)) continue;
+    let u = raw;
+    if (raw.startsWith(APP_BASE)) { u = 'app:' + raw.slice(APP_BASE.length); if (SESSION_SKIP.test(u)) continue; }
+    else if (!/^https?:\/\//i.test(raw)) continue;
+    if (t.id === active) act = list.length;
+    list.push({ u, p: t.profile, t: t.title, i: /^https?:\/\//.test(t.icon || '') ? t.icon : '' });
+  }
+  return { tabs: list.slice(0, 40), active: act < 0 ? list.length - 1 : Math.min(act, 39) };
+}
+function saveSessionNow() {
+  clearTimeout(sesTimer); sesTimer = null;
+  if (!sessionReady || !win || win.isDestroyed()) return;
+  try { fs.writeFileSync(sessionFile(), JSON.stringify(sessionTabs())); } catch {}
+}
+function saveSession() { if (!sessionReady || sesTimer) return; sesTimer = setTimeout(saveSessionNow, 800); }
+function restoreSession() {
+  if (settings.get().startup === 'new') return false;
+  let d; try { d = JSON.parse(fs.readFileSync(sessionFile(), 'utf8')); } catch { return false; }
+  const items = [];
+  for (const s of (Array.isArray(d.tabs) ? d.tabs : []).slice(0, 40)) {
+    let u = String(s.u || '');
+    if (u.startsWith('app:')) { const rel = u.slice(4); if (!/^[\w-]+\.html(#[\w-]*)?$/.test(rel) || !fs.existsSync(path.join(__dirname, rel.split('#')[0]))) continue; u = APP_BASE + rel; }
+    else if (!/^https?:\/\//i.test(u)) continue;
+    items.push({ u, p: profiles().some(x => x.id === s.p) ? s.p : 'default', t: s.t, i: s.i });
+  }
+  if (!items.length) return false;
+  const act = Math.min(Math.max(+d.active || 0, 0), items.length - 1), ids = [];
+  items.forEach((s, i) => ids.push(newTab(s.u, { profile: s.p, defer: i !== act, title: s.t, icon: s.i }))); // only the tab in front loads now
+  switchTab(ids[act]);
+  return true;
+}
+
+/* ---------- Search suggestions from your own history (nothing is sent to anyone) ---------- */
+const searchStores = {};
+const searchOf = id => (searchStores[id] ||= store(id === 'default' ? 'searches' : 'searches-' + id, []));
+const SEARCH_PAGE = /google\.[a-z.]+\/search|bing\.com\/search|duckduckgo\.com\/\?|youtube\.com\/results|search\.yahoo\.com\/search/i;
+function noteSearch(url, pid) { // remember what you searched for, whichever way you searched
+  let q = '';
+  try {
+    const u = new URL(url), h = u.hostname.replace(/^www\./, '');
+    if (/^google\.[a-z.]+$/.test(h) && u.pathname === '/search') q = u.searchParams.get('q');
+    else if (h === 'bing.com' && u.pathname === '/search') q = u.searchParams.get('q');
+    else if (h === 'duckduckgo.com' && u.pathname === '/') q = u.searchParams.get('q');
+    else if (h === 'youtube.com' && u.pathname === '/results') q = u.searchParams.get('search_query');
+    else if (h === 'search.yahoo.com' && u.pathname.startsWith('/search')) q = u.searchParams.get('p');
+  } catch {}
+  q = (q || '').trim().slice(0, 120); if (!q) return;
+  const st = searchOf(pid), l = st.get(), i = l.findIndex(x => x.q.toLowerCase() === q.toLowerCase());
+  if (i >= 0) { l[i].n = (l[i].n || 1) + 1; l[i].t = Date.now(); l.unshift(l.splice(i, 1)[0]); } else l.unshift({ q, n: 1, t: Date.now() });
+  l.length = Math.min(l.length, 500); st.save();
+}
+function suggest(q, pid) {
+  q = String(q || '').trim(); if (!q || q.length > 100 || settings.get().suggest === false) return [];
+  const lq = q.toLowerCase(), out = [], seen = new Set();
+  const add = (type, text, sub, key) => { if (out.length < 8 && !seen.has(key)) { seen.add(key); out.push({ type, text: String(text).slice(0, 140), sub: String(sub || '').slice(0, 160) }); } };
+  const searches = searchOf(pid).get();
+  searches.filter(x => x.q.toLowerCase().startsWith(lq) && x.q.toLowerCase() !== lq).slice(0, 4).forEach(x => add('search', x.q, '', 's:' + x.q.toLowerCase()));
+  bookmarks.get().filter(b => ((b.title || '') + ' ' + b.url).toLowerCase().includes(lq)).slice(0, 2).forEach(b => add('bookmark', b.title || b.url, b.url, 'u:' + b.url));
+  for (const h of hist(pid).get()) { if (out.length >= 8) break; if (!SEARCH_PAGE.test(h.url) && ((h.title || '') + ' ' + h.url).toLowerCase().includes(lq)) add('history', h.title || h.url, h.url, 'u:' + h.url); }
+  searches.filter(x => x.q.toLowerCase().includes(lq)).slice(0, 3).forEach(x => add('search', x.q, '', 's:' + x.q.toLowerCase()));
+  return out;
+}
+const sg = { win: null, ready: false, list: [], sel: -1, rect: null };
+const sgSend = () => { if (sg.win && !sg.win.isDestroyed() && sg.ready) sg.win.webContents.send('msg', { type: 'sg', list: sg.list, sel: sg.sel }); };
+function sgHide() { sg.list = []; sg.sel = -1; if (sg.win && !sg.win.isDestroyed() && sg.win.isVisible()) sg.win.hide(); }
+function sgUpdate() {
+  if (!sg.list.length || !sg.rect || !win || win.isDestroyed()) return sgHide();
+  if (!sg.win || sg.win.isDestroyed()) {
+    sg.ready = false;
+    sg.win = new BrowserWindow({ parent: win, frame: false, focusable: false, show: false, skipTaskbar: true, resizable: false, movable: false, minimizable: false, maximizable: false,
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#262d3f' : '#ffffff', webPreferences: { preload: PRELOAD, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+    sg.win.setMenu(null);
+    sg.win.on('closed', () => { sg.win = null; });
+    sg.win.webContents.once('did-finish-load', () => { sg.ready = true; sgSend(); });
+    sg.win.loadFile('sugg.html');
+  }
+  const cb = win.getContentBounds(), r = sg.rect;
+  sg.win.setBounds({ x: Math.round(cb.x + r.x), y: Math.round(cb.y + r.y + r.h + 3), width: Math.max(260, Math.round(r.w)), height: Math.min(sg.list.length, 8) * 40 + 14 });
+  sgSend();
+  if (!sg.win.isVisible()) sg.win.showInactive();
 }
 
 /* ---------- Sidebar ---------- */
@@ -1366,7 +1464,7 @@ ipcMain.on('cmd', (e, c, a) => {
   if (!trusted(e)) return;
   const wc = cur();
   switch (c) {
-    case 'go': wc?.loadURL(gate(toUrl(String(a)))); break;
+    case 'go': sgHide(); wc?.loadURL(gate(toUrl(String(a)))); break;
     case 'proceed': proceed(wc, a); break;
     case 'back': wc?.navigationHistory.goBack(); break;
     case 'forward': wc?.navigationHistory.goForward(); break;
@@ -1391,6 +1489,18 @@ ipcMain.on('cmd', (e, c, a) => {
       else if (k === 'manage') openInternal('settings');
       break;
     }
+    case 'sg': {
+      if (settings.get().suggest === false || !a || !a.rect || !isFinite(a.rect.x + a.rect.y + a.rect.w + a.rect.h)) { sgHide(); break; }
+      sg.rect = { x: +a.rect.x, y: +a.rect.y, w: +a.rect.w, h: +a.rect.h };
+      sg.list = suggest(a.q, tab()?.profile || 'default'); sg.sel = -1; sgUpdate(); break;
+    }
+    case 'sgMove': {
+      const n = sg.list.length; if (!n) break;
+      sg.sel = ((sg.sel + 1 + (a > 0 ? 1 : -1) + (n + 1)) % (n + 1)) - 1; sgSend();
+      const sl = sg.list[sg.sel]; win.webContents.send('msg', { type: 'sg-fill', text: sl ? (sl.type === 'search' ? sl.text : sl.sub) : null }); break;
+    }
+    case 'sgHide': sgHide(); break;
+    case 'sgPick': { const sl = sg.list[+a]; if (sl) { const target = sl.type === 'search' ? sl.text : sl.sub; sgHide(); win.webContents.send('msg', { type: 'sg-done' }); cur()?.loadURL(gate(toUrl(target))); } break; }
     case 'dlcard': showDlCard(a && isFinite(a.x) && isFinite(a.y) ? { x: +a.x, y: +a.y } : dlRect); break;
     case 'dlrect': if (a && isFinite(a.x) && isFinite(a.y)) dlRect = { x: +a.x, y: +a.y }; break;
     case 'dlcardSize': if (dcard && !dcard.isDestroyed() && e.sender === dcard.webContents) dcard.setContentSize(410, Math.min(Math.max(Math.round(+a) || 120, 120), 560)); break;
@@ -1474,6 +1584,11 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltFav': { const k = a.src + '|' + a.k, F = liveCfg().favs, i = F.indexOf(k); if (i >= 0) F.splice(i, 1); else F.push(k); settings.save(); break; }
     case 'ltPlay': return livePlay(a && a.src, a && a.k).then(() => ({}), err => { live.st.error = String(err.message || err); livePush(); return { error: live.st.error }; });
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
+    case 'getStartup': return settings.get().startup || 'continue';
+    case 'setStartup': settings.get().startup = a === 'new' ? 'new' : 'continue'; settings.save(); break;
+    case 'getSuggest': return settings.get().suggest !== false;
+    case 'setSuggest': settings.get().suggest = !!a; settings.save(); if (!a) sgHide(); break;
+    case 'clearSearches': for (const p of profiles()) { const sr = searchOf(p.id); sr.get().length = 0; sr.save(); } break;
     case 'getYt': return !!settings.get().ytAds;
     case 'setYt': settings.get().ytAds = !!a; settings.save(); break;
     case 'getDark': return settings.get().darkSites !== false;
@@ -1483,7 +1598,7 @@ ipcMain.handle('data', (e, what, a) => {
     case 'setTheme': setTheme(a); break;
     case 'bookmarks': return bookmarks.get();
     case 'downloads': return downloads.map(({ name, received, total, state }) => ({ name, received, total, state }));
-    case 'clearHistory': { const h = hist(pf(e)); h.get().length = 0; h.save(); break; }
+    case 'clearHistory': { const h = hist(pf(e)); h.get().length = 0; h.save(); const sr = searchOf(pf(e)); sr.get().length = 0; sr.save(); break; }
     case 'rmBookmark': { const b = bookmarks.get(), k = b.findIndex(x => x.url === a); if (k >= 0) b.splice(k, 1); bookmarks.save(); push(); break; }
     case 'dlOpen': if (d?.state === 'completed') shell.openPath(d.path); break;
     case 'dlShow': if (d) shell.showItemInFolder(d.path); break;

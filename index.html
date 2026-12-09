@@ -155,8 +155,14 @@ $('shield').onclick = () => cmd('shield');
 $('dl').onclick = e => { const r = e.currentTarget.getBoundingClientRect(); cmd('dlcard', { x: r.right, y: r.bottom }); };
 $('menu').onclick = e => { const r = e.currentTarget.getBoundingClientRect(); cmd('menu', { x: r.left, y: r.bottom }); };
 $('url').addEventListener('focus', e => setTimeout(() => e.target.select()));
+let typed = '', sgTimer = 0;
+const askSg = () => { const r = $('omni').getBoundingClientRect(); cmd('sg', { q: $('url').value, rect: { x: r.left, y: r.top, w: r.width, h: r.height } }); };
+$('url').addEventListener('input', () => { typed = $('url').value; clearTimeout(sgTimer); sgTimer = setTimeout(askSg, 70); });
 $('url').addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); cmd('sgMove', e.key === 'ArrowDown' ? 1 : -1); }
   if (e.key === 'Enter' && e.target.value.trim()) { cmd('go', e.target.value); e.target.blur(); }
-  if (e.key === 'Escape') { e.target.value = S.url || ''; e.target.blur(); }
+  if (e.key === 'Escape') { cmd('sgHide'); e.target.value = S.url || ''; e.target.blur(); }
 });
+$('url').addEventListener('blur', () => setTimeout(() => cmd('sgHide'), 120));
+hub.onMsg(m => { if (m.type === 'sg-fill') $('url').value = m.text == null ? typed : m.text; else if (m.type === 'sg-done') $('url').blur(); });
 </script></body></html>
