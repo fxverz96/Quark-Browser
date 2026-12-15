@@ -21,6 +21,7 @@ const ageDays = () => Math.floor((Date.now() - BUILT) / 864e5);
 
 // The browser was renamed; keep using the original data folder so profiles, logins and settings carry over
 app.setPath('userData', path.join(app.getPath('appData'), 'StreamHub'));
+try { fs.mkdirSync(app.getPath('userData'), { recursive: true }); } catch {} // a brand-new PC has no data folder yet
 process.on('uncaughtException', err => { // keep running; note the problem in a log file instead of a crash dialog
   try { fs.appendFileSync(path.join(app.getPath('userData'), 'error.log'), `${new Date().toISOString()} ${(err && err.stack) || err}\n`); } catch {}
 });
@@ -50,6 +51,7 @@ const sideDefaults = [
 if (!settings.get().sidebar) { settings.get().sidebar = sideDefaults; settings.save(); }
 const side = () => settings.get().sidebar;
 if (!settings.get().liveAdded) { const sb = settings.get().sidebar; sb.splice(Math.min(2, sb.length), 0, { id: 'livetv', name: 'Live TV', url: 'quark://livetv', color: '#8b5cf6' }); settings.get().liveAdded = 1; settings.save(); }
+if (!settings.get().phoneAdded) { const sb = settings.get().sidebar; sb.splice(Math.min(3, sb.length), 0, { id: 'phone', name: 'Phone Mirror', url: 'quark://phone', color: '#10b981' }); settings.get().phoneAdded = 1; settings.save(); }
 const scDefaults = [
   { name: 'YouTube', url: 'https://www.youtube.com', icon: 'youtube.svg' },
   { name: 'Facebook', url: 'https://www.facebook.com', icon: 'facebook.svg' },
@@ -687,7 +689,7 @@ const crypto = require('crypto');
 const EXE = process.platform === 'win32' ? '.exe' : '';
 const testMode = () => !app.isPackaged;
 const toolsDir = () => (testMode() && process.env.SH_TOOLSDIR) || path.join(app.getPath('userData'), 'components');
-const TOOL_FILE = { ytdlp: 'yt-dlp', deno: 'deno', ffmpeg: 'ffmpeg', mpv: 'mpv', '7zr': '7zr' };
+const TOOL_FILE = { ytdlp: 'yt-dlp', deno: 'deno', ffmpeg: 'ffmpeg', mpv: 'mpv', '7zr': '7zr', scrcpy: 'scrcpy/scrcpy', adb: 'scrcpy/adb' };
 const toolPath = n => (testMode() && process.env['SH_' + n.toUpperCase()]) || path.join(toolsDir(), TOOL_FILE[n] + EXE);
 const TOOL_INFO = { ytdlp: { name: 'yt-dlp (video fetcher)', mb: 24 }, deno: { name: 'Deno (runs YouTube\'s scripts)', mb: 43 }, ffmpeg: { name: 'FFmpeg (joins video + audio, makes MP3)', mb: 115 } };
 const toolsMissing = () => Object.keys(TOOL_INFO).filter(n => !fs.existsSync(toolPath(n)));
@@ -1179,7 +1181,10 @@ function liveStop(kill) {
   if (live.host && !live.host.isDestroyed()) live.host.hide();
   if (kill) push();
 }
-app.on('before-quit', () => { saveSessionNow(); liveStop(true); });
+app.on('before-quit', () => {
+  saveSessionNow(); liveStop(true);
+  if (typeof phStopAll === 'function') { phStopAll(); if (adbUsed) { try { require('child_process').execFileSync(toolPath('adb'), ['kill-server'], { env: adbEnv(), timeout: 3000, windowsHide: true }); } catch {} } }
+});
 
 function openLiveTv() {
   const t = tabs.find(x => x.view.webContents.getURL().startsWith(LIVE_URL));
@@ -1209,6 +1214,173 @@ async function installMpv(report) {
   fs.copyFileSync(exe, path.join(dir, 'mpv' + EXE));
   const dll = findFile(work, 'd3dcompiler_43.dll'); if (dll) fs.copyFileSync(dll, path.join(dir, 'd3dcompiler_43.dll'));
   fs.rmSync(tmp, { force: true }); fs.rmSync(work, { recursive: true, force: true });
+}
+
+/* ---------- Phone Mirror (scrcpy + adb, fetched on first use; sound stays on the phone) ---------- */
+const PHONE_URL = page('phone.html');
+const phCfg = () => (settings.get().phone ||= { saved: [] });
+const phInstalled = () => fs.existsSync(toolPath('scrcpy')) && fs.existsSync(toolPath('adb'));
+const phWait = ms => (testMode() && process.env.SH_PH_FAST ? 30 : ms);
+const HP = /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/;
+let adbUsed = false, lastDevices = [];
+// Quark uses its own adb server port so it never fights with another adb on this computer
+const adbEnv = () => ({ ...process.env, ANDROID_ADB_SERVER_PORT: '5038', ADB: toolPath('adb'), PATH: path.dirname(toolPath('adb')) + path.delimiter + (process.env.PATH || '') });
+const adb = (args, ms = 15000) => new Promise(res => {
+  adbUsed = true;
+  execFile(toolPath('adb'), args, { env: adbEnv(), windowsHide: true, timeout: ms, maxBuffer: 1 << 22 }, (err, out, er) => {
+    out = String(out || ''); er = String(er || '');
+    res({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, out, text: out + er + (err && !out && !er ? String(err.message || '') : '') });
+  });
+});
+function parseDevices(t) {
+  const list = [];
+  for (const l of String(t).split(/\r?\n/)) {
+    const m = /^(\S+)\s+(device|unauthorized|offline|authorizing|no permissions\S*)\b\s*(.*)$/.exec(l.trim());
+    if (!m || m[1].startsWith('*')) continue;
+    const model = ((/model:(\S+)/.exec(m[3]) || [])[1] || '').replace(/_/g, ' ');
+    list.push({ serial: m[1], state: m[2].startsWith('no permissions') ? 'unauthorized' : m[2], model, wifi: /^[\d.]+:\d+$/.test(m[1]) || m[1].startsWith('adb-') });
+  }
+  return list;
+}
+function parseMdns(t) {
+  const o = { pairing: [], connect: [] };
+  for (const l of String(t).split(/\r?\n/)) {
+    const hp = (/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\s*$/.exec(l) || [])[1]; if (!hp) continue;
+    if (l.includes('_adb-tls-pairing')) o.pairing.push(hp); else if (l.includes('_adb-tls-connect')) o.connect.push(hp);
+  }
+  return o;
+}
+function friendlyAdb(t) {
+  t = String(t || '');
+  if (/unauthorized/i.test(t)) return 'Allow USB debugging on your phone (tap "Allow"), then try again.';
+  if (/wrong password|password timeout|Failed: .*pair|pairing/i.test(t)) return 'Pairing failed. Check the 6-digit code and the pairing address shown on the phone. The code changes every time you open the pairing screen.';
+  if (/cannot connect|unable to connect|failed to connect|connection refused|timed out|no route/i.test(t)) return 'Could not reach the phone. Check that it is on the same Wi-Fi and Wireless debugging is on. After pairing, use the address shown on the main Wireless debugging screen (not the pairing address).';
+  if (/more than one device/i.test(t)) return 'More than one phone is connected. Unplug the one you do not need.';
+  if (/Could not find any ADB device|no devices|not found/i.test(t)) return 'Phone not found. Check the cable or the Wi-Fi connection.';
+  const line = t.split(/\r?\n/).reverse().find(l => /ERROR|error:|failed/i.test(l));
+  return ((line || t).replace(/^.*?(ERROR|error):\s*/i, '').trim().slice(0, 200)) || 'Something went wrong';
+}
+async function installScrcpy(report) {
+  const dir = toolsDir(), a = await findGhAsset('Genymobile/scrcpy', /\/scrcpy-win64-v[\d.]+\.zip$/), tmp = path.join(dir, 'scrcpy.part'), work = path.join(dir, 'unpack-scrcpy');
+  fs.mkdirSync(dir, { recursive: true });
+  await downloadTo(a.url, tmp, report);
+  if ((await sha256(tmp)) !== a.sha.toLowerCase()) { fs.rmSync(tmp, { force: true }); throw new Error('The download failed the safety check, so it was not installed'); }
+  fs.rmSync(work, { recursive: true, force: true }); fs.mkdirSync(work, { recursive: true });
+  await unzip(tmp, work);
+  const exe = findFile(work, 'scrcpy.exe'); if (!exe) throw new Error('scrcpy was missing from the download');
+  const dest = path.join(dir, 'scrcpy'); fs.rmSync(dest, { recursive: true, force: true }); fs.mkdirSync(dest, { recursive: true });
+  for (const f of fs.readdirSync(path.dirname(exe))) { const s = path.join(path.dirname(exe), f); if (fs.statSync(s).isFile()) fs.copyFileSync(s, path.join(dest, f)); }
+  fs.rmSync(tmp, { force: true }); fs.rmSync(work, { recursive: true, force: true });
+}
+const sendPh = m => { const t = tabs.find(x => !x.view.webContents.isDestroyed() && x.view.webContents.getURL().startsWith(PHONE_URL)); if (t) t.view.webContents.send('msg', m); };
+const phRemember = (hp, model) => { const L = phCfg().saved; if (!L.some(x => x.hp === hp)) { L.unshift({ hp, model: model || '' }); L.length = Math.min(L.length, 8); settings.save(); } };
+
+const mirrors = new Map(); // serial -> { proc, state: starting|running|reconnecting, tries, error, userStop, opts, wifi }
+const mirrorState = () => { const o = {}; for (const [s, m] of mirrors) o[s] = { state: m.state, tries: m.tries, error: m.error || '' }; return o; };
+const phPush = () => sendPh({ type: 'ph', mirrors: mirrorState() });
+function mirrorStart(serial, o) {
+  if (!/^[\w.:-]+$/.test(serial)) throw new Error('Bad device');
+  if (!phInstalled()) throw new Error('Phone Mirror is not installed yet');
+  const prev = mirrors.get(serial); if (prev && prev.state !== 'stopped') return;
+  const m = { proc: null, state: 'starting', tries: 0, error: '', userStop: false, opts: o || {}, wifi: /^[\d.]+:\d+$/.test(serial) };
+  mirrors.set(serial, m); phPush(); mirrorRun(serial, m);
+}
+function mirrorStop(serial) {
+  const m = mirrors.get(serial); if (!m) return;
+  m.userStop = true;
+  if (m.proc) { try { m.proc.kill(); } catch {} } else { mirrors.delete(serial); phPush(); }
+}
+const phStopAll = () => { for (const s of [...mirrors.keys()]) mirrorStop(s); };
+function mirrorEnd(serial, m, error) { mirrors.delete(serial); if (error) { m.error = error; mirrors.set(serial, { ...m, state: 'stopped' }); } phPush(); }
+function mirrorRun(serial, m) {
+  const model = (lastDevices.find(d => d.serial === serial) || {}).model || 'Phone';
+  const args = ['-s', serial, '--no-audio', '--stay-awake', '--video-bit-rate', '8M', '--window-title', 'Phone Mirror - ' + model];
+  if (m.opts.screenOff) args.push('--turn-screen-off');
+  if (m.opts.onTop) args.push('--always-on-top');
+  if (m.opts.touches) args.push('--show-touches');
+  const t0 = Date.now(); let log = '', proc;
+  try { proc = spawn(toolPath('scrcpy'), args, { env: adbEnv(), windowsHide: false }); } catch (err) { return mirrorEnd(serial, m, String(err.message || err)); }
+  m.proc = proc;
+  const mark = () => { if (m.proc === proc && m.state !== 'running') { m.state = 'running'; m.error = ''; phPush(); } };
+  const timer = setTimeout(mark, phWait(4000));
+  const onData = d => { log = (log + d).slice(-4000); if (/Renderer:|Texture:|Device:/.test(log)) mark(); };
+  proc.stdout.on('data', onData); proc.stderr.on('data', onData);
+  proc.on('error', err => { log += String(err.message || err); });
+  proc.on('exit', async code => { // 'exit' (not 'close'): adb's background server can keep the output pipes open after scrcpy has ended
+    clearTimeout(timer); m.proc = null;
+    await new Promise(r => setTimeout(r, 150)); // let the last lines of output arrive
+    if (m.userStop) { mirrors.delete(serial); return phPush(); }
+    if (code === 0) { mirrors.delete(serial); return phPush(); }     // window closed by the user
+    if (Date.now() - t0 > 20000) m.tries = 0;                         // it worked for a while, so start counting again
+    if (/unauthorized/i.test(log)) return mirrorEnd(serial, m, friendlyAdb('unauthorized'));
+    if (++m.tries > 5) return mirrorEnd(serial, m, friendlyAdb(log) + ' (gave up after 5 tries)');
+    m.state = 'reconnecting'; phPush();
+    const ok = await phReconnect(serial, m);
+    if (m.userStop) { mirrors.delete(serial); return phPush(); }
+    if (!ok) { if (m.error) return mirrorEnd(serial, m, m.error); }
+    mirrorRun(serial, m);
+  });
+}
+async function phReconnect(serial, m) {
+  for (let i = 0; i < 12 && !m.userStop; i++) {
+    await new Promise(r => setTimeout(r, phWait(i ? 2000 : 1200)));
+    if (m.wifi) await adb(['connect', serial], 8000);
+    const r = await adb(['devices', '-l'], 8000); lastDevices = parseDevices(r.out);
+    const d = lastDevices.find(x => x.serial === serial);
+    if (d && d.state === 'device') return true;
+    if (d && d.state === 'unauthorized') { m.error = friendlyAdb('unauthorized'); return false; }
+  }
+  return false;
+}
+async function phUsbWifi(serial) {
+  if (!/^[\w.-]+$/.test(serial)) throw new Error('Bad device');
+  let r = await adb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'], 10000);
+  let ip = (/inet (\d+\.\d+\.\d+\.\d+)\//.exec(r.out) || [])[1];
+  if (!ip) { r = await adb(['-s', serial, 'shell', 'ip', 'route'], 10000); ip = (/src (\d+\.\d+\.\d+\.\d+)/.exec(r.out) || [])[1]; }
+  if (!ip) throw new Error("Could not find the phone's Wi-Fi address. Turn Wi-Fi on (same network as this computer) and try again.");
+  await adb(['-s', serial, 'tcpip', '5555'], 10000);
+  await new Promise(res => setTimeout(res, phWait(1800)));
+  const hp = ip + ':5555';
+  r = await adb(['connect', hp], 10000);
+  if (!/connected to/i.test(r.text) || /cannot|failed|unable/i.test(r.text)) throw new Error(friendlyAdb(r.text));
+  phRemember(hp, (lastDevices.find(d => d.serial === serial) || {}).model);
+  return hp;
+}
+async function phHandle(what, a) {
+  try {
+    switch (what) {
+      case 'phInit': return { installed: phInstalled(), saved: phCfg().saved, mirrors: mirrorState() };
+      case 'phInstall': await installScrcpy((got, total) => sendPh({ type: 'ph-install', got, total })); return {};
+      case 'phDevices': {
+        if (!phInstalled()) return { devices: [], mirrors: {} };
+        const r = await adb(['devices', '-l'], 10000); lastDevices = parseDevices(r.out);
+        for (const d of lastDevices) if (d.state === 'device' && /:5555$/.test(d.serial)) phRemember(d.serial, d.model);
+        return { devices: lastDevices, mirrors: mirrorState(), err: r.code && !lastDevices.length ? friendlyAdb(r.text) : '' };
+      }
+      case 'phDiscover': return phInstalled() ? parseMdns((await adb(['mdns', 'services'], 10000)).text) : { pairing: [], connect: [] };
+      case 'phPair': {
+        const hp = String(a.hp || '').trim(), code = String(a.code || '').trim();
+        if (!HP.test(hp) || !/^\d{6}$/.test(code)) return { error: 'Enter the pairing address like 192.168.1.5:37123 and the 6-digit code.' };
+        const r = await adb(['pair', hp, code], 25000);
+        return /Successfully paired/i.test(r.text) ? { ok: true } : { error: friendlyAdb(/fail|wrong/i.test(r.text) ? r.text : 'pairing ' + r.text) };
+      }
+      case 'phConnect': {
+        const hp = String(a || '').trim();
+        if (!HP.test(hp)) return { error: 'Type the address like 192.168.1.5:41234 (the one shown on the main Wireless debugging screen).' };
+        const r = await adb(['connect', hp], 12000);
+        return /(connected to|already connected)/i.test(r.text) && !/cannot|failed|unable/i.test(r.text) ? { ok: true } : { error: friendlyAdb(r.text) };
+      }
+      case 'phUsbWifi': return { ok: true, hp: await phUsbWifi(String(a)) };
+      case 'phStart': mirrorStart(String(a.serial), { screenOff: !!a.screenOff, onTop: !!a.onTop, touches: !!a.touches }); return {};
+      case 'phStop': mirrorStop(String(a)); return {};
+      case 'phForget': phCfg().saved = phCfg().saved.filter(x => x.hp !== a); settings.save(); return { saved: phCfg().saved };
+    }
+  } catch (err) { return { error: String(err.message || err) }; }
+}
+function openPhone() {
+  const t = tabs.find(x => x.view.webContents.getURL().startsWith(PHONE_URL));
+  if (openPanel) showPanel(null);
+  if (t) switchTab(t.id); else newTab(PHONE_URL, { profile: 'default' });
 }
 
 /* ---------- Session restore: reopen the tabs that were open last time ---------- */
@@ -1313,6 +1485,7 @@ function showPanel(id) {
 
 function togglePanel(id) {
   if (id === 'livetv') { openLiveTv(); return; }
+  if (id === 'phone') { openPhone(); return; }
   if (openPanel === id) return showPanel(null);
   const it = side().find(s => s.id === id); if (!it) return;
   if (!panels[id]) {
@@ -1353,7 +1526,7 @@ function removeSide(id) {
 function sideMenu(id) {
   const it = side().find(s => s.id === id); if (!it) return;
   Menu.buildFromTemplate([
-    { label: 'Open in new tab', click: () => (id === 'livetv' ? openLiveTv() : newTab(it.url)) },
+    { label: 'Open in new tab', click: () => (id === 'livetv' ? openLiveTv() : id === 'phone' ? openPhone() : newTab(it.url)) },
     { label: 'Remove from sidebar', click: () => removeSide(id) }
   ]).popup({ window: win });
 }
@@ -1584,6 +1757,9 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltFav': { const k = a.src + '|' + a.k, F = liveCfg().favs, i = F.indexOf(k); if (i >= 0) F.splice(i, 1); else F.push(k); settings.save(); break; }
     case 'ltPlay': return livePlay(a && a.src, a && a.k).then(() => ({}), err => { live.st.error = String(err.message || err); livePush(); return { error: live.st.error }; });
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
+    case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': return phHandle(what, a);
+    case 'suggest': return suggest(a, pf(e));
+    case 'recentSearches': return settings.get().suggest === false ? [] : searchOf(pf(e)).get().slice(0, 6).map(x => ({ type: 'search', text: x.q, sub: '' }));
     case 'getStartup': return settings.get().startup || 'continue';
     case 'setStartup': settings.get().startup = a === 'new' ? 'new' : 'continue'; settings.save(); break;
     case 'getSuggest': return settings.get().suggest !== false;

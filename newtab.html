@@ -8,6 +8,16 @@ body{height:100vh;display:flex;flex-direction:column;align-items:center;justify-
 h1{font-size:46px;background:linear-gradient(90deg,#2dd4bf,#38bdf8);-webkit-background-clip:text;color:transparent}
 input{width:min(640px,86vw);height:54px;padding:0 24px;border-radius:27px;border:1px solid var(--line);background:var(--in);color:var(--txt);font-size:16px;outline:0}
 input::placeholder{color:var(--dim)}
+#box{position:relative;width:min(640px,86vw)}
+#box input{width:100%}
+#sg{position:absolute;top:60px;left:0;right:0;z-index:10;background:var(--in);border:1px solid var(--line);border-radius:22px;padding:6px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+#sg .r{display:flex;align-items:center;gap:12px;height:42px;padding:0 14px;border-radius:12px;cursor:pointer}
+#sg .r.on,#sg .r:hover{background:var(--line)}
+#sg .ic{width:20px;text-align:center;color:var(--dim);flex:none}
+#sg .tx{min-width:0;flex:1;display:flex;align-items:baseline;gap:10px}
+#sg .tx b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:62%}
+#sg .tx small{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+[hidden]{display:none!important}
 input:focus{border-color:#2dd4bf}
 nav{display:flex;gap:26px;flex-wrap:wrap;justify-content:center;max-width:min(760px,90vw)}
 nav a{display:flex;flex-direction:column;align-items:center;gap:8px;width:76px;color:var(--txt);text-decoration:none;font-size:12px}
@@ -19,16 +29,32 @@ nav a:hover .t{transform:scale(1.08)}
 </style></head>
 <body>
 <h1>Quark</h1>
-<input id="q" placeholder="Search or paste link" autofocus autocomplete="off" spellcheck="false">
+<div id="box"><input id="q" placeholder="Search or paste link" autofocus autocomplete="off" spellcheck="false"><div id="sg" hidden></div></div>
 <nav id="nav"></nav>
 <script>
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let list = [], sel = -1, typed = '', tmr = 0;
+const dest = s => /^https?:\/\//i.test(s) ? s : /^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(s) ? 'https://' + s : 'https://www.google.com/search?q=' + encodeURIComponent(s);
+const go = s => { s = String(s).trim(); if (s) location.href = dest(s); };
+const fillOf = x => x.type === 'search' ? x.text : x.sub;
+const IC = { search: '🔍', history: '🕘', bookmark: '★' };
+function drawSg() {
+  sg.hidden = !list.length;
+  sg.innerHTML = list.map((x, i) => `<div class="r${i === sel ? ' on' : ''}" data-i="${i}"><span class="ic">${IC[x.type] || '🔍'}</span><div class="tx"><b>${esc(x.text)}</b>${x.sub ? `<small>${esc(x.sub)}</small>` : ''}</div></div>`).join('');
+}
+async function ask() { typed = q.value; list = typed.trim() ? await hub.data('suggest', typed) : await hub.data('recentSearches'); sel = -1; drawSg(); }
+q.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(ask, 60); });
+q.addEventListener('focus', () => { if (!q.value.trim()) ask(); });
 q.addEventListener('keydown', e => {
-  const s = q.value.trim();
-  if (e.key !== 'Enter' || !s) return;
-  location.href = /^https?:\/\//i.test(s) ? s
-    : /^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(s) ? 'https://' + s
-    : 'https://www.google.com/search?q=' + encodeURIComponent(s);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (!list.length) return; e.preventDefault();
+    sel = ((sel + 1 + (e.key === 'ArrowDown' ? 1 : -1) + list.length + 1) % (list.length + 1)) - 1;
+    q.value = sel < 0 ? typed : fillOf(list[sel]); drawSg();
+  } else if (e.key === 'Escape') { list = []; drawSg(); }
+  else if (e.key === 'Enter') go(q.value);
 });
+sg.addEventListener('mousedown', e => { const r = e.target.closest('[data-i]'); if (r) { e.preventDefault(); go(fillOf(list[+r.dataset.i])); } });
+document.addEventListener('mousedown', e => { if (!e.target.closest('#box')) { list = []; drawSg(); } });
 const mk = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt) e.textContent = txt; return e; };
 async function render() {
   const list = await hub.data('shortcuts');

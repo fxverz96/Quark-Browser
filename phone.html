@@ -1,0 +1,167 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="color-scheme" content="dark light"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'"><title>Phone Mirror</title><link rel="icon" href="icons/phone.svg">
+<style>
+:root{--bg:#232a3b;--card:#2a3246;--line:#3a4358;--txt:#e8ebf2;--dim:#9aa3b8;--hov:#323b52;--acc:#2dd4bf}
+@media (prefers-color-scheme:light){:root{--bg:#f5f7fb;--card:#ffffff;--line:#d5dbe7;--txt:#1d2330;--dim:#5d6678;--hov:#dfe5f0;--acc:#0d9488}}
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{background:var(--bg);color:var(--txt);font:14px "Segoe UI",system-ui,sans-serif;overflow:auto}
+#app{max-width:860px;margin:0 auto;padding:28px 24px 48px}
+h1{font-size:26px;margin-bottom:4px}
+.sub{color:var(--dim);margin-bottom:22px;line-height:1.6}
+h2{font-size:15px;margin:22px 0 10px}
+button{font:inherit;color:var(--txt);background:var(--hov);border:0;border-radius:18px;padding:8px 16px;cursor:pointer;white-space:nowrap}
+button:hover{filter:brightness(1.15)}
+button:disabled{opacity:.5}
+.go{background:var(--acc);color:#06201c;font-weight:600}
+input[type=text]{height:38px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--txt);padding:0 12px;font:inherit;outline:0;min-width:0}
+input[type=text]:focus{border-color:var(--acc)}
+small,.dim{color:var(--dim);font-size:12px}
+.err{color:#f87171}.ok{color:var(--acc);font-weight:600}
+.card{background:var(--card);border-radius:16px;padding:16px 18px;margin-bottom:12px}
+.dev{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.dev .ic{font-size:30px}
+.dev .info{flex:1;min-width:200px}
+.dev .info b{display:block;font-size:16px}
+.badge{border-radius:12px;padding:3px 10px;font-size:12px;font-weight:600;background:var(--hov)}
+.badge.on{background:var(--acc);color:#06201c}.badge.warn{background:#f59e0b;color:#2a1a00}.badge.bad{background:#ef4444;color:#fff}
+.opts{display:flex;gap:16px;flex-wrap:wrap;width:100%;color:var(--dim);font-size:12px;margin-top:10px}
+.opts label{display:flex;gap:6px;align-items:center;cursor:pointer}
+details.card summary{cursor:pointer;font-weight:600;font-size:15px}
+details.card[open] summary{margin-bottom:10px}
+ol{margin:6px 0 4px 20px;line-height:1.8;color:var(--dim)}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center;flex-wrap:wrap}
+.row input{flex:1;min-width:150px}
+.bar{height:8px;border-radius:4px;background:var(--hov);overflow:hidden;margin:12px 0 4px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#22d3ee,#8b5cf6,#f472b6)}
+code{background:var(--hov);padding:1px 6px;border-radius:6px}
+</style></head>
+<body><div id="app">
+  <h1>Phone Mirror</h1>
+  <p class="sub">See your Android phone on this computer and control it with the mouse and keyboard. Sound stays on the phone.</p>
+  <div id="body"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const sid = s => 'dm-' + String(s).replace(/[^\w]/g, '_');
+let devs = [], mir = {}, saved = [], opts = { screenOff: false, onTop: false, touches: false };
+const setH = (el, h) => { if (el._h !== h) { el.innerHTML = h; el._h = h; } };
+const say = (id, t, bad, good) => { const e = $(id); if (e) { e.className = bad ? 'err' : good ? 'ok' : 'dim'; e.textContent = t; } };
+
+function needInstall() {
+  $('body').innerHTML = `<div class="card"><b>One-time setup</b><p class="dim" style="margin:8px 0 14px;line-height:1.6">Phone Mirror uses <b>scrcpy</b> and <b>ADB</b>, two free open-source tools (about 12 MB, from their official release page). They are downloaded once and checked for safety.</p><div id="ip"></div><button class="go" id="inst">Install</button></div>`;
+  $('inst').onclick = async () => {
+    $('inst').disabled = true;
+    const r = await hub.data('phInstall');
+    if (r && r.error) { $('ip').innerHTML = `<p class="err">${esc(r.error)}</p>`; $('inst').disabled = false; return; }
+    boot();
+  };
+}
+function main() {
+  $('body').innerHTML = `
+  <h2 style="margin-top:0">Your phone</h2><div id="devs"></div>
+  <h2>Connect a phone</h2>
+  <details class="card" id="usb" open><summary>1 · USB cable (easiest)</summary>
+    <ol><li>On the phone open <b>Settings → About phone</b> and tap <b>Build number</b> 7 times.</li><li>Open <b>Settings → System → Developer options</b> and turn on <b>USB debugging</b>.</li><li>Plug the phone into this computer. When the phone asks, tap <b>Allow</b> (tick “Always allow”).</li></ol>
+    <small>The phone appears above by itself. Use a data cable, not a charge-only one.</small></details>
+  <details class="card" id="wifi"><summary>2 · Wi-Fi, no cable (Android 11 or newer)</summary>
+    <ol><li>Phone and computer must be on the <b>same Wi-Fi</b>.</li><li>Open <b>Developer options → Wireless debugging</b>, turn it on, then tap <b>Pair device with pairing code</b>.</li><li>Type the pairing address and the 6-digit code here:</li></ol>
+    <div id="found" class="dim"></div>
+    <div class="row"><input type="text" id="phost" placeholder="Pairing address, e.g. 192.168.1.5:37123" autocomplete="off"><input type="text" id="pcode" placeholder="6-digit code" style="max-width:150px;flex:none" autocomplete="off"><button class="go" id="pairBtn">Pair</button></div>
+    <ol start="4"><li>After pairing, the phone usually connects by itself. If not, go back to the main <b>Wireless debugging</b> screen and type the address shown there (it is a different port):</li></ol>
+    <div class="row"><input type="text" id="chost" placeholder="Connect address, e.g. 192.168.1.5:41234" autocomplete="off"><button class="go" id="connBtn">Connect</button></div>
+    <small id="wmsg"></small></details>
+  <details class="card"><summary>3 · USB once, then Wi-Fi (most stable)</summary>
+    <p class="dim" style="line-height:1.7">Connect the phone with the cable (option 1). On its card above press <b>Switch to Wi-Fi</b>. After that you can unplug the cable. This stays connected longer than Wireless debugging and needs no pairing code. It lasts until the phone restarts.</p></details>
+  <div id="savedBox"></div>
+  <p class="dim" style="margin-top:14px;line-height:1.6">If the mirror window closes because the connection dropped, Quark reconnects and reopens it by itself.</p>`;
+  $('pairBtn').onclick = pair; $('connBtn').onclick = connect;
+  $('wifi').addEventListener('toggle', poll);
+  $('devs').addEventListener('click', devClick);
+  $('devs').addEventListener('change', e => { const k = e.target.dataset.o; if (k) opts[k] = e.target.checked; });
+  drawSaved(); tick(); setInterval(tick, 2000); setInterval(poll, 3000);
+}
+function badge(d) {
+  const m = mir[d.serial];
+  if (m) return m.state === 'running' ? ['Mirroring', 'on'] : m.state === 'reconnecting' ? [`Reconnecting… (${m.tries}/5)`, 'warn'] : m.state === 'starting' ? ['Starting…', 'warn'] : ['Stopped', 'bad'];
+  if (d.state === 'device') return ['Ready', ''];
+  if (d.state === 'unauthorized') return ['Allow on phone', 'warn'];
+  return [d.state, 'bad'];
+}
+function drawDevs() {
+  const h = devs.length ? devs.map(d => {
+    const m = mir[d.serial], [t, c] = badge(d), busy = m && (m.state === 'running' || m.state === 'reconnecting' || m.state === 'starting');
+    return `<div class="card"><div class="dev"><div class="ic">📱</div><div class="info"><b>${esc(d.model || 'Android phone')}</b><small>${d.wifi ? 'Wi-Fi' : 'USB'} · ${esc(d.serial)}</small></div><span class="badge ${c}">${esc(t)}</span>
+      ${busy ? `<button data-a="stop" data-s="${esc(d.serial)}">Stop</button>` : `<button class="go" data-a="start" data-s="${esc(d.serial)}" ${d.state === 'device' ? '' : 'disabled'}>Mirror</button>`}
+      ${!d.wifi && d.state === 'device' ? `<button data-a="wifi" data-s="${esc(d.serial)}">Switch to Wi-Fi</button>` : ''}</div>
+      ${d.state === 'unauthorized' ? '<p class="dim" style="margin-top:8px">Look at the phone and tap <b>Allow</b> on the “Allow USB debugging?” message.</p>' : ''}
+      ${m && m.error ? `<p class="err" style="margin-top:8px">${esc(m.error)}</p>` : ''}
+      <div class="opts"><label><input type="checkbox" data-o="screenOff" ${opts.screenOff ? 'checked' : ''}> Turn the phone screen off while mirroring</label><label><input type="checkbox" data-o="onTop" ${opts.onTop ? 'checked' : ''}> Keep the window on top</label><label><input type="checkbox" data-o="touches" ${opts.touches ? 'checked' : ''}> Show touches</label></div><small id="${sid(d.serial)}"></small></div>`;
+  }).join('') : '<div class="card dim">No phone found yet. Connect one with an option below.</div>';
+  setH($('devs'), h);
+}
+async function devClick(e) {
+  const b = e.target.closest('[data-a]'); if (!b) return;
+  const s = b.dataset.s, a = b.dataset.a;
+  if (a === 'start') { await hub.data('phStart', { serial: s, ...opts }); tick(); }
+  else if (a === 'stop') { await hub.data('phStop', s); tick(); }
+  else if (a === 'wifi') {
+    b.disabled = true; b.textContent = 'Working…';
+    const r = await hub.data('phUsbWifi', s);
+    b.disabled = false; b.textContent = 'Switch to Wi-Fi';
+    const el = $(sid(s));
+    if (el) { if (r.error) { el.className = 'err'; el.textContent = r.error; } else { el.className = 'ok'; el.textContent = 'Now on Wi-Fi (' + r.hp + '). You can unplug the cable.'; } }
+    tick();
+  }
+}
+async function tick() {
+  const r = await hub.data('phDevices');
+  devs = r.devices || []; mir = r.mirrors || mir; drawDevs();
+}
+async function pair() {
+  say('wmsg', 'Pairing…'); $('pairBtn').disabled = true;
+  const r = await hub.data('phPair', { hp: $('phost').value, code: $('pcode').value });
+  $('pairBtn').disabled = false;
+  if (r.error) return say('wmsg', r.error, true);
+  say('wmsg', 'Paired! Connecting…');
+  const f = await hub.data('phDiscover'), host = $('phost').value.trim().split(':')[0];
+  const c = (f.connect || []).find(x => x.startsWith(host + ':')) || (f.connect || [])[0];
+  if (c) { const k = await hub.data('phConnect', c); if (k.ok) { say('wmsg', 'Connected! Your phone is listed above.', false, true); return tick(); } }
+  say('wmsg', 'Paired. Now type the address from the main Wireless debugging screen into the second box and press Connect.');
+}
+async function connect() {
+  say('wmsg', 'Connecting…'); $('connBtn').disabled = true;
+  const r = await hub.data('phConnect', $('chost').value); $('connBtn').disabled = false;
+  if (r.error) return say('wmsg', r.error, true);
+  say('wmsg', 'Connected! Your phone is listed above.', false, true); tick();
+}
+async function poll() {
+  const w = $('wifi'); if (!w || !w.open) return;
+  const f = await hub.data('phDiscover'); if (!f || !$('found')) return;
+  const p = (f.pairing || [])[0], c = (f.connect || [])[0];
+  setH($('found'), (p ? `Found your phone ready to pair: <code>${esc(p)}</code> <button data-use="${esc(p)}" style="padding:2px 10px">Use</button>` : 'Waiting for the pairing screen on the phone…') + (c ? `<br>Found a phone to connect to: <code>${esc(c)}</code> <button data-usec="${esc(c)}" style="padding:2px 10px">Use</button>` : ''));
+}
+document.addEventListener('click', e => {
+  const u = e.target.closest('[data-use]'), c = e.target.closest('[data-usec]');
+  if (u) $('phost').value = u.dataset.use;
+  if (c) $('chost').value = c.dataset.usec;
+  const f = e.target.closest('[data-forget]'); if (f) hub.data('phForget', f.dataset.forget).then(r => { saved = r.saved || []; drawSaved(); });
+  const q = e.target.closest('[data-quick]'); if (q) { q.disabled = true; hub.data('phConnect', q.dataset.quick).then(r => { q.disabled = false; if (r.error) say('wmsg', r.error, true); else tick(); }); }
+});
+function drawSaved() {
+  const b = $('savedBox'); if (!b) return;
+  b.innerHTML = saved.length ? `<h2>Saved Wi-Fi phones</h2>` + saved.map(s => `<div class="card dev"><div class="ic">📶</div><div class="info"><b>${esc(s.model || 'Android phone')}</b><small>${esc(s.hp)}</small></div><button class="go" data-quick="${esc(s.hp)}">Connect</button><button data-forget="${esc(s.hp)}">Remove</button></div>`).join('') : '';
+}
+hub.onMsg(m => {
+  if (m.type === 'ph') { mir = m.mirrors || {}; drawDevs(); }
+  else if (m.type === 'ph-install' && $('ip')) { const p = m.total ? Math.round(m.got / m.total * 100) : 0; $('ip').innerHTML = `<div class="bar"><i style="width:${p}%"></i></div><small>${(m.got / 1e6).toFixed(1)} of ${(m.total / 1e6).toFixed(1)} MB</small>`; }
+});
+async function boot() {
+  const i = await hub.data('phInit');
+  saved = i.saved || []; mir = i.mirrors || {};
+  i.installed ? main() : needInstall();
+}
+boot();
+</script></body></html>
