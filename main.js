@@ -26,7 +26,7 @@ process.on('uncaughtException', err => { // keep running; note the problem in a 
   try { fs.appendFileSync(path.join(app.getPath('userData'), 'error.log'), `${new Date().toISOString()} ${(err && err.stack) || err}\n`); } catch {}
 });
 const CHROME_H = 88; // tab strip 40 + toolbar 48
-const SIDE_W = 52, PANEL_W = 580;
+const SIDE_W = 52, PANEL_W = 720, PANEL_CSS_W = 900; // sidebar apps (WhatsApp, Telegram...) need ~900 CSS px; narrower panels are zoomed out to fit
 const ICON = path.join(__dirname, 'icon.ico');
 const PRELOAD = path.join(__dirname, 'preload.js');
 const page = f => pathToFileURL(path.join(__dirname, f)).href;
@@ -190,6 +190,9 @@ function createWindow() {
   win.webContents.once('did-finish-load', () => { try { if (!restoreSession()) newTab(); } catch { newTab(); } sessionReady = true; saveSession(); });
 }
 
+function panelZoom(v, pw) { // keep the page's layout width at PANEL_CSS_W so it never overflows sideways
+  try { const wc = v.webContents, z = Math.max(0.5, Math.min(1, pw / PANEL_CSS_W)); v._pw = pw; if (Math.abs(wc.getZoomFactor() - z) > 0.001) wc.setZoomFactor(z); } catch {}
+}
 function layout() {
   if (!win || win.isDestroyed()) return;
   setImmediate(placeLive);
@@ -199,7 +202,7 @@ function layout() {
   for (const [id, v] of Object.entries(panels)) {
     const show = id === openPanel && pw > 0;
     v.setVisible(show);
-    if (show) v.setBounds({ x: left, y: top, width: pw, height: h - top });
+    if (show) { v.setBounds({ x: left, y: top, width: pw, height: h - top }); panelZoom(v, pw); }
   }
 }
 
@@ -1496,6 +1499,7 @@ function togglePanel(id) {
     wc.on('page-favicon-updated', (_, icons) => {
       if (icons[0] && it.icon !== icons[0]) { it.icon = icons[0]; settings.save(); push(); }
     });
+    for (const ev of ['did-finish-load', 'did-navigate', 'did-navigate-in-page']) wc.on(ev, () => { if (view._pw) panelZoom(view, view._pw); });
     wc.loadURL(it.url);
   }
   showPanel(id);
