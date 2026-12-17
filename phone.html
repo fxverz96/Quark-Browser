@@ -75,6 +75,10 @@ function main() {
     <small id="wmsg"></small></details>
   <details class="card"><summary>3 · USB once, then Wi-Fi (most stable)</summary>
     <p class="dim" style="line-height:1.7">Connect the phone with the cable (option 1). On its card above press <b>Switch to Wi-Fi</b>. After that you can unplug the cable. This stays connected longer than Wireless debugging and needs no pairing code. It lasts until the phone restarts.</p></details>
+  <details class="card"><summary>4 · iPhone or iPad (view only)</summary>
+    <p class="dim" style="line-height:1.7">Apple does not let another device control an iPhone, and iPhone mirroring works through <b>AirPlay</b>, so it is different from Android:</p>
+    <ol><li>You can only <b>watch</b> the iPhone screen on this computer. You cannot control it with the mouse.</li><li>The <b>sound plays on the computer</b>, not on the phone.</li><li>This computer needs an <b>AirPlay receiver</b> program (Windows has none built in). UxPlay is free and open source but needs a technical setup; there are also paid receiver programs. Quark does not include one yet.</li></ol>
+    <small>To send files to or from an iPhone, use <b>File Share</b> in the sidebar. It works in the iPhone’s browser, with nothing to install.</small></details>
   <div id="savedBox"></div>
   <p class="dim" style="margin-top:14px;line-height:1.6">If the mirror window closes because the connection dropped, Quark reconnects and reopens it by itself.</p>`;
   $('pairBtn').onclick = pair; $('connBtn').onclick = connect;

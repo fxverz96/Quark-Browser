@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer: ipc } = require('electron');
+const { contextBridge, ipcRenderer: ipc, webUtils } = require('electron');
 // Only Quark's own pages (local files) get the API; websites never see it.
 if (location.protocol === 'file:') {
   contextBridge.exposeInMainWorld('hub', {
@@ -6,7 +6,8 @@ if (location.protocol === 'file:') {
     data: (w, a) => ipc.invoke('data', w, a),
     onState: fn => ipc.on('state', (_, s) => fn(s)),
     onFocusUrl: fn => ipc.on('focus-url', () => fn()),
-    onMsg: fn => ipc.on('msg', (_, m) => fn(m))
+    onMsg: fn => ipc.on('msg', (_, m) => fn(m)),
+    pathOf: f => { try { return webUtils.getPathForFile(f); } catch { return ''; } } // for files dropped on a Quark page
   });
 }
 

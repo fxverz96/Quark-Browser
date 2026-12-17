@@ -63,7 +63,9 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0}
 #np b{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #ctl{display:flex;align-items:center;gap:6px}
 #ctl button{width:34px;height:34px;padding:0;border-radius:50%;font-size:15px}
-#ctl button#nopic{width:auto;padding:0 12px;border-radius:17px;font-size:12px;color:var(--dim)}
+#ctl button#nopic,#ctl button#nl{width:auto;padding:0 12px;border-radius:17px;font-size:12px;color:var(--dim)}
+#np small{display:block;white-space:normal;line-height:1.3;max-height:2.7em;overflow:hidden}
+#bar{height:auto;min-height:52px}
 #vol{width:90px;accent-color:var(--acc)}
 #stage{flex:1;min-height:0;background:#000;position:relative;display:grid;place-items:center}
 #hint{color:#9aa3b8;text-align:center;max-width:420px;line-height:1.6;padding:20px}
@@ -95,7 +97,7 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0}
   </aside>
   <main>
     <div id="bar"><div id="np"><b id="name">Pick a channel</b><small id="status"></small></div>
-      <div id="ctl"><button id="nopic" title="Use mpv's own window instead">No picture?</button><button id="pp" title="Pause / play">⏸</button><button id="mu" title="Mute">🔊</button><input type="range" id="vol" min="0" max="130" value="100" title="Volume"><button id="fs" title="Full screen">⛶</button><button id="stop" title="Stop">■</button></div></div>
+      <div id="ctl"><button id="nl" hidden title="This event has more than one link: try the next one">Next link</button><button id="nopic" title="Use mpv's own window instead">No picture?</button><button id="pp" title="Pause / play">⏸</button><button id="mu" title="Mute">🔊</button><input type="range" id="vol" min="0" max="130" value="100" title="Volume"><button id="fs" title="Full screen">⛶</button><button id="stop" title="Stop">■</button></div></div>
     <div id="stage"><div id="hint"></div></div>
   </main>
 </section>
@@ -115,13 +117,17 @@ function applyState(s) {
   if (s.playing && !since) since = Date.now(); if (!s.playing) since = 0;
   $('name').textContent = s.name || 'Pick a channel';
   const pic = s.playing && s.vw ? ` · ${s.vw}×${s.vh}${s.vf ? ' ' + s.vf : ''}${s.hw && s.hw !== 'no' ? ' · GPU' : ''}` : (s.playing ? ' · audio only so far' : '');
-  $('status').textContent = s.error ? s.error : s.buffering ? 'Buffering…' : s.playing ? (s.paused ? 'Paused' : 'Playing') + pic : (s.name ? 'Starting…' : '');
+  const lk = s.links > 1 ? ` · link ${s.li} of ${s.links}` : '';
+  $('status').textContent = s.error ? s.error : s.note && !s.playing ? s.note : s.buffering ? 'Buffering…' + lk : s.playing ? (s.paused ? 'Paused' : 'Playing') + pic + lk : (s.name ? 'Starting…' : '');
+  $('nl').hidden = !(s.links > 1);
   $('status').className = s.error ? 'err' : '';
   $('pp').textContent = s.paused ? '▶' : '⏸'; $('mu').textContent = s.mute ? '🔇' : '🔊'; $('vol').value = s.volume || 100;
   $('nopic').hidden = !s.playing || $('sep').checked;
 }
+$('nl').onclick = () => hub.cmd('ltNext');
 hub.onMsg(m => {
   if (m.type === 'lt') applyState(m.st);
+  else if (m.type === 'lt-sources') hub.data('ltInit').then(async i => { const had = src; fillSources(i.sources, had || lsGet('src')); if (!had && src) { showAdd(false); await initSource(); } });
   else if (m.type === 'lt-install' && $('ip')) { const p = m.total ? Math.round(m.got / m.total * 100) : 0; $('ip').innerHTML = `<div class="bar"><i style="width:${p}%"></i></div><small>${(m.got / 1e6).toFixed(1)} of ${(m.total / 1e6).toFixed(1)} MB</small>`; }
 });
 

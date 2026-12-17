@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow, net: eNet } = require('electron');
 const path = require('path'), fs = require('fs');
 const { pathToFileURL } = require('url');
 const { ElectronBlocker } = require('@ghostery/adblocker-electron');
@@ -14,7 +14,27 @@ app.userAgentFallback = UA;
 const FF_OS = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
   : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10.15' : 'X11; Linux x86_64';
 const FF_UA = `Mozilla/5.0 (${FF_OS}; rv:140.0) Gecko/20100101 Firefox/140.0`;
-app.on('web-contents-created', (_, wc) => { wc.on('will-attach-webview', e => e.preventDefault()); });
+function editMenu(wc, p) { // Cut / Copy / Paste ... for any text box; calls the page directly so it also works inside tab views
+  const f = p.editFlags || {}, m = [
+    { label: 'Undo', enabled: !!f.canUndo, click: () => wc.undo() }, { label: 'Redo', enabled: !!f.canRedo, click: () => wc.redo() }, { type: 'separator' },
+    { label: 'Cut', enabled: !!f.canCut, click: () => wc.cut() }, { label: 'Copy', enabled: !!f.canCopy, click: () => wc.copy() }, { label: 'Paste', enabled: !!f.canPaste, click: () => wc.paste() }];
+  if (typeof win !== 'undefined' && win && !win.isDestroyed() && wc === win.webContents) { // the address bar
+    m.push({ label: 'Paste and go', click: async () => { // (clipboard.readText() gives a Promise in this Electron)
+      const t = String(await clipboard.readText()).replace(/\s+/g, ' ').trim(); if (!t) return;
+      sgHide(); cur()?.loadURL(gate(toUrl(t))); cur()?.focus();
+    } });
+  }
+  m.push({ type: 'separator' }, { label: 'Select all', enabled: f.canSelectAll !== false, click: () => wc.selectAll() });
+  return m;
+}
+app.on('web-contents-created', (_, wc) => {
+  wc.on('will-attach-webview', e => e.preventDefault());
+  // text boxes in Quark's own window and dialogs (tab pages have their own menu below)
+  wc.on('context-menu', (_e, p) => {
+    if (!p.isEditable || tabs.some(t => t.view.webContents === wc)) return;
+    Menu.buildFromTemplate(editMenu(wc, p)).popup();
+  });
+});
 let BUILT = Date.now();
 try { BUILT = Date.parse(JSON.parse(fs.readFileSync(path.join(__dirname, 'build-info.json'), 'utf8')).builtAt) || BUILT; } catch {}
 const ageDays = () => Math.floor((Date.now() - BUILT) / 864e5);
@@ -52,6 +72,7 @@ if (!settings.get().sidebar) { settings.get().sidebar = sideDefaults; settings.s
 const side = () => settings.get().sidebar;
 if (!settings.get().liveAdded) { const sb = settings.get().sidebar; sb.splice(Math.min(2, sb.length), 0, { id: 'livetv', name: 'Live TV', url: 'quark://livetv', color: '#8b5cf6' }); settings.get().liveAdded = 1; settings.save(); }
 if (!settings.get().phoneAdded) { const sb = settings.get().sidebar; sb.splice(Math.min(3, sb.length), 0, { id: 'phone', name: 'Phone Mirror', url: 'quark://phone', color: '#10b981' }); settings.get().phoneAdded = 1; settings.save(); }
+if (!settings.get().shareAdded) { const sb = settings.get().sidebar, i = sb.findIndex(x => x.id === 'phone'); sb.splice(i >= 0 ? i + 1 : sb.length, 0, { id: 'share', name: 'File Share', url: 'quark://share', color: '#8b5cf6' }); settings.get().shareAdded = 1; settings.save(); }
 const scDefaults = [
   { name: 'YouTube', url: 'https://www.youtube.com', icon: 'youtube.svg' },
   { name: 'Facebook', url: 'https://www.facebook.com', icon: 'facebook.svg' },
@@ -187,7 +208,7 @@ function createWindow() {
   win.on('resize', layout);
   win.on('blur', () => sgHide());
   for (const ev of ['move', 'minimize', 'restore', 'enter-full-screen', 'leave-full-screen']) win.on(ev, () => placeLive());
-  win.webContents.once('did-finish-load', () => { try { if (!restoreSession()) newTab(); } catch { newTab(); } sessionReady = true; saveSession(); });
+  win.webContents.once('did-finish-load', () => { try { if (!restoreSession()) newTab(); } catch { newTab(); } sessionReady = true; saveSession(); setTimeout(() => liveDefaults().catch(() => {}), testMode() ? 500 : 4000); });
 }
 
 function panelZoom(v, pw) { // keep the page's layout width at PANEL_CSS_W so it never overflows sideways
@@ -278,8 +299,8 @@ function newTab(url = NEWTAB, opts = {}) {
     if (p.linkURL) m.push({ label: 'Open link in new tab', click: () => newTab(p.linkURL) },
       { label: 'Copy link', click: () => clipboard.writeText(p.linkURL) }, { type: 'separator' });
     if (p.mediaType === 'image' && p.srcURL) m.push({ label: 'Open image in new tab', click: () => newTab(p.srcURL) });
-    if (p.selectionText) m.push({ role: 'copy' });
-    if (p.isEditable) m.push({ role: 'paste' });
+    if (p.isEditable) { Menu.buildFromTemplate(editMenu(wc, p)).popup(); return; }
+    if (p.selectionText) m.push({ label: 'Copy', click: () => wc.copy() });
     m.push({ label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
       { label: 'Reload', click: () => wc.reload() },
       { label: 'Inspect', click: () => wc.inspectElement(p.x, p.y) });
@@ -1007,13 +1028,26 @@ async function stremioChannels(src) { // Stremio add-on: channels come from its 
   }
   return out;
 }
-async function stremioStream(src, x) {
+const STREAM_RANK = u => (/m3u8/i.test(u) ? 0 : /\.mpd(\?|$)/i.test(u) ? 3 : 1); // HLS first, DASH last
+async function stremioStreams(src, x) { // every playable link of an event, best first
   const j = JSON.parse(await getTextUA(`${stBase(src.url)}/stream/${x.type}/${encodeURIComponent(x.id)}.json`));
-  const s = (j.streams || []).find(z => LIVE_OK.test(z.url || ''));
-  if (!s) throw new Error('This add-on gave no playable link (torrent-only and external links are not supported yet)');
-  const rq = (s.behaviorHints && s.behaviorHints.proxyHeaders && s.behaviorHints.proxyHeaders.request) || {};
-  return { url: s.url, ua: rq['User-Agent'] || rq['user-agent'] || '', ref: rq.Referer || rq.referer || '',
-    headers: Object.entries(rq).filter(([k]) => !/^(user-agent|referer)$/i.test(k)).map(([k, v]) => `${k}: ${v}`) };
+  const all = Array.isArray(j.streams) ? j.streams : [], ok = [];
+  all.forEach((z, i) => {
+    if (!LIVE_OK.test(z.url || '')) return;
+    const rq = (z.behaviorHints && z.behaviorHints.proxyHeaders && z.behaviorHints.proxyHeaders.request) || {};
+    ok.push({ url: z.url, i, rank: STREAM_RANK(z.url), label: [z.name, z.title || z.description].filter(Boolean).join(' · ').replace(/\s+/g, ' ').trim().slice(0, 70) || 'Link ' + (i + 1),
+      ua: rq['User-Agent'] || rq['user-agent'] || '', ref: rq.Referer || rq.referer || '',
+      headers: Object.entries(rq).filter(([k]) => !/^(user-agent|referer)$/i.test(k)).map(([k, v]) => `${k}: ${v}`) });
+  });
+  ok.sort((a, b) => a.rank - b.rank || a.i - b.i);
+  if (!ok.length) {
+    const tor = all.filter(z => z.infoHash).length, ext = all.filter(z => z.externalUrl).length;
+    throw new Error(!all.length ? 'No stream is available for this event yet. Live links usually appear shortly before it starts, so try again a little later or pick another event.'
+      : tor && !ext ? 'This event only has torrent links, which Quark cannot play yet. Try another event.'
+      : ext && !tor ? 'This event only offers links that open on a website, which Quark cannot play. Try another event.'
+      : 'This event has no link that Quark can play right now. Try another event.');
+  }
+  return ok;
 }
 
 async function liveLoad(src, force) {
@@ -1048,6 +1082,17 @@ async function liveAdd(raw, name) {
   return { id: src.id, name: src.name, type, count: list.length };
 }
 
+const SV_URL = (testMode() && process.env.SH_LIVE_DEFAULT_URL) || 'https://stremverse.onrender.com/manifest.json';
+const LIVE_DEFAULTS = [{ name: 'StremVerse', url: SV_URL, host: new URL(SV_URL).host }];
+const hostOf = u => { try { return new URL(u).host; } catch { return ''; } };
+async function liveDefaults() { // make sure the built-in sources are there; a source the person removed stays removed
+  const L = liveCfg(); L.dropped ||= [];
+  for (const d of LIVE_DEFAULTS) {
+    if (L.dropped.includes(d.host) || L.sources.some(s => hostOf(s.url) === d.host)) continue;
+    try { await liveAdd(d.url, d.name); sendLt({ type: 'lt-sources' }); }
+    catch (e) { try { fs.appendFileSync(path.join(app.getPath('userData'), 'error.log'), `${new Date().toISOString()} default Live TV source ${d.name}: ${e.message || e}\n`); } catch {} }
+  }
+}
 async function liveList(srcId, q = {}) {
   const src = liveCfg().sources.find(s => s.id === srcId); if (!src) return { total: 0, all: 0, groups: [], items: [] };
   const all = await liveLoad(src), favs = new Set(liveCfg().favs), qq = String(q.q || '').trim().toLowerCase();
@@ -1108,8 +1153,8 @@ function mpvLine(line) {
     else if (m.name === 'video-params/w') st.vw = m.data || 0; else if (m.name === 'video-params/h') st.vh = m.data || 0;
     else if (m.name === 'video-format') st.vf = m.data || ''; else if (m.name === 'hwdec-current') st.hw = m.data || '';
   } else if (m.event === 'start-file') { st.playing = false; st.buffering = true; st.error = ''; st.vw = st.vh = 0; st.vf = ''; }
-  else if (m.event === 'file-loaded') { st.playing = true; st.buffering = false; st.error = ''; }
-  else if (m.event === 'end-file') { st.playing = false; st.buffering = false; if (m.reason === 'error') st.error = 'This stream could not be played' + (m.file_error ? ' (' + m.file_error + ')' : ''); }
+  else if (m.event === 'file-loaded') { clearTimeout(live.wd); st.playing = true; st.buffering = false; st.error = ''; st.note = ''; }
+  else if (m.event === 'end-file') { st.playing = false; st.buffering = false; if (m.reason === 'error') { if (live.links) { liveFail(); return; } st.error = 'This stream could not be played' + (m.file_error ? ' (' + m.file_error + ')' : ''); } }
   else if (m.event === 'client-message' && m.args && m.args[0] === 'quark') { if (m.args[1] === 'fs') liveFs(!live.fs); else if (m.args[1] === 'esc' && live.fs) liveFs(false); }
   livePush();
 }
@@ -1162,18 +1207,35 @@ async function ensureMpv() {
 async function livePlay(srcId, key) {
   const src = liveCfg().sources.find(s => s.id === srcId); if (!src) throw new Error('That source was removed');
   const c = (await liveLoad(src)).find(x => x.k === key); if (!c) throw new Error('Channel not found');
-  let url = c.u, hd = { ua: c.ua || '', ref: c.ref || '', headers: [] };
-  live.st = { ...live.st, name: c.n, error: '', playing: false, buffering: true };
+  clearTimeout(live.wd); live.links = null;
+  live.st = { ...live.st, name: c.n, error: '', note: '', playing: false, buffering: true, links: 0, li: 0, label: '' };
   livePush();
-  if (c.x) { const r = await stremioStream(src, c.x); url = r.url; hd = { ua: r.ua, ref: r.ref, headers: r.headers }; }
-  if (!LIVE_OK.test(url || '')) throw new Error('This link type is not supported');
-  await ensureMpv();
-  await mpvSend(['set_property', 'user-agent', hd.ua || UA]);
-  await mpvSend(['set_property', 'referrer', hd.ref || '']);
-  await mpvSend(['set_property', 'http-header-fields', hd.headers || []]);
-  await mpvSend(['loadfile', url, 'replace']);
-  await mpvSend(['set_property', 'pause', false]);
+  live.links = c.x ? await stremioStreams(src, c.x) : [{ url: c.u, label: '', ua: c.ua || '', ref: c.ref || '', headers: [] }];
+  await liveTry(0);
 }
+async function liveTry(i) {
+  const links = live.links, l = links && links[i]; if (!l) return;
+  live.li = i; clearTimeout(live.wd);
+  live.st = { ...live.st, error: '', playing: false, buffering: true, links: links.length, li: i + 1, label: l.label };
+  livePush();
+  if (!LIVE_OK.test(l.url || '')) return liveFail();
+  await ensureMpv();
+  await mpvSend(['set_property', 'network-timeout', 12]).catch(() => {});  // give up on a dead link after 12 s, then try the next one
+  await mpvSend(['set_property', 'user-agent', l.ua || UA]);
+  await mpvSend(['set_property', 'referrer', l.ref || '']);
+  await mpvSend(['set_property', 'http-header-fields', l.headers || []]);
+  await mpvSend(['loadfile', l.url, 'replace']);
+  await mpvSend(['set_property', 'pause', false]);
+  live.wd = setTimeout(() => { if (live.links === links && live.li === i && !live.st.playing) liveFail(); }, 30000);
+}
+function liveFail() { // this link did not work: go to the next one, or explain
+  clearTimeout(live.wd);
+  const n = live.links ? live.links.length : 0;
+  if (live.links && live.li + 1 < n) { live.st = { ...live.st, note: `Link ${live.li + 1} did not work, trying link ${live.li + 2}…` }; livePush(); liveTry(live.li + 1).catch(() => {}); return; }
+  live.st = { ...live.st, playing: false, buffering: false, note: '', error: n > 1 ? `None of the ${n} links worked right now. The event may not have started yet, or the provider is blocking it. Try again in a few minutes or pick another event.` : 'This stream could not be played right now. The event may not have started yet, or the provider is blocking it.' };
+  mpvSend(['stop']).catch(() => {}); livePush();
+}
+const liveNext = () => { if (live.links && live.links.length > 1) liveTry((live.li + 1) % live.links.length).catch(() => {}); };
 
 function liveFs(on) { live.fs = !!on; win.setFullScreen(live.fs); setTimeout(placeLive, 80); livePush(); }
 function liveStop(kill) {
@@ -1185,7 +1247,7 @@ function liveStop(kill) {
   if (kill) push();
 }
 app.on('before-quit', () => {
-  saveSessionNow(); liveStop(true);
+  saveSessionNow(); liveStop(true); if (typeof shStop === 'function') shStop();
   if (typeof phStopAll === 'function') { phStopAll(); if (adbUsed) { try { require('child_process').execFileSync(toolPath('adb'), ['kill-server'], { env: adbEnv(), timeout: 3000, windowsHide: true }); } catch {} } }
 });
 
@@ -1386,6 +1448,172 @@ function openPhone() {
   if (t) switchTab(t.id); else newTab(PHONE_URL, { profile: 'default' });
 }
 
+/* ---------- File Share: send files between this computer and a phone on the same Wi-Fi ---------- */
+const SHARE_URL = page('share.html');
+const shHttp = require('http'), { pipeline: shPipe } = require('stream');
+const shCfg = () => (settings.get().share ||= { ask: true });
+const share = { srv: null, port: 0, token: '', addrIdx: 0, url: '', qr: '', last: 0, idle: 0, clients: new Map(), files: new Map(), uploads: new Map() };
+const RISKY_OPEN = /\.(exe|msi|bat|cmd|com|scr|pif|lnk|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|jar|reg|dll|cpl|msc|apk|appx|msix)$/i;
+const privIp = ip => { ip = String(ip || '').replace(/^::ffff:/, ''); return /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) || ip === '::1' || /^f[cd]/i.test(ip) || /^fe80/i.test(ip); };
+function lanAddrs() {
+  if (testMode() && process.env.SH_LAN_IP) return [{ name: 'test', ip: process.env.SH_LAN_IP }]; // tests only (never in the installed app)
+  const out = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) for (const a of list || []) if (a.family === 'IPv4' && !a.internal && privIp(a.address)) out.push({ name, ip: a.address });
+  return out.sort((x, y) => (y.ip.startsWith('192.168.') ? 1 : 0) - (x.ip.startsWith('192.168.') ? 1 : 0));
+}
+const recvDir = () => (testMode() && process.env.SH_RECV_DIR) || path.join(app.getPath('downloads'), 'Quark Received');
+function safeName(n) {
+  n = String(n || '').split(/[\\/]/).pop().replace(/[\u0000-\u001f<>:"|?*]/g, '_').replace(/^[ .]+|[ .]+$/g, '');
+  if (!n) n = 'file';
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(n)) n = '_' + n;
+  if (n.length > 150) { const e = path.extname(n).slice(0, 20); n = n.slice(0, 150 - e.length) + e; }
+  return n;
+}
+function uniquePath(dir, name) {
+  const ext = path.extname(name), base = name.slice(0, name.length - ext.length);
+  let p = path.join(dir, name);
+  for (let i = 1; fs.existsSync(p) && i < 1000; i++) p = path.join(dir, `${base} (${i})${ext}`);
+  return p;
+}
+const devName = ua => /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? (((/;\s*([^;)]+?)\s+Build/.exec(ua) || [])[1]) || 'Android phone').slice(0, 40) : /Windows/.test(ua) ? 'Windows PC' : /Mac/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux device' : 'Device';
+const shNotify = (title, body) => { try { new Notification({ title, body }).show(); } catch {} };
+function shState() {
+  return {
+    running: !!share.srv, url: share.url, qr: share.qr, addrs: lanAddrs(), addrIdx: share.addrIdx, ask: shCfg().ask !== false,
+    clients: [...share.clients.values()].map(c => ({ id: c.id, name: c.name, ip: c.ip, state: c.state })),
+    shared: [...share.files.values()].map(f => ({ id: f.id, name: f.name, size: f.size, dl: f.dl })),
+    uploads: [...share.uploads.values()].slice(-30).reverse().map(u => ({ id: u.id, name: u.name, got: u.got, total: u.total, state: u.state, from: u.from, canOpen: !RISKY_OPEN.test(u.name) }))
+  };
+}
+const shPush = () => { const t = tabs.find(x => !x.view.webContents.isDestroyed() && x.view.webContents.getURL().startsWith(SHARE_URL)); if (t) t.view.webContents.send('msg', { type: 'sh', state: shState() }); };
+let shTm = 0; const shPushSoon = () => { if (!shTm) shTm = setTimeout(() => { shTm = 0; shPush(); }, 250); };
+async function shMakeUrl() {
+  const a = lanAddrs()[share.addrIdx];
+  share.url = a ? `http://${a.ip}:${share.port}/${share.token}/` : '';
+  share.qr = share.url ? await require('qrcode').toDataURL(share.url, { margin: 1, width: 400, errorCorrectionLevel: 'M' }) : '';
+}
+async function shStart() {
+  if (share.srv) return;
+  if (!lanAddrs().length) throw new Error('No Wi-Fi or network connection found. Connect this computer to the same Wi-Fi as the phone, then try again.');
+  const srv = shHttp.createServer(shServe);
+  srv.requestTimeout = 0; srv.headersTimeout = 60000; srv.keepAliveTimeout = 5000; // big files on slow Wi-Fi must not time out
+  const tryListen = port => new Promise(res => { const bad = () => res(false); srv.once('error', bad); srv.listen(port, '0.0.0.0', () => { srv.removeListener('error', bad); res(true); }); });
+  let ok = false; for (let p = 8765; p < 8785 && !ok; p++) ok = await tryListen(p);
+  if (!ok && !(await tryListen(0))) throw new Error('Could not open a network port for sharing.');
+  srv.on('error', () => {});
+  share.srv = srv; share.port = srv.address().port; share.token = crypto.randomBytes(12).toString('base64url'); share.addrIdx = 0; share.last = Date.now();
+  share.clients.clear(); share.files.clear();
+  await shMakeUrl();
+  share.idle = setInterval(() => { if (Date.now() - share.last > 30 * 60 * 1000) { shStop(); shNotify('File Share stopped', 'Nothing happened for 30 minutes, so sharing was switched off.'); } }, 60000);
+}
+function shStop() {
+  clearInterval(share.idle);
+  if (share.srv) { try { share.srv.close(); share.srv.closeAllConnections && share.srv.closeAllConnections(); } catch {} }
+  share.srv = null; share.url = ''; share.qr = ''; share.clients.clear(); share.files.clear();
+  shPush();
+}
+let shPage = null;
+function shServe(req, res) {
+  const ip = String(req.socket.remoteAddress || '');
+  const plain = (code, msg) => { if (!res.headersSent) res.writeHead(code, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end(msg || ''); };
+  if (!privIp(ip)) return plain(403);                                   // only devices on the local network
+  let u; try { u = new URL(req.url, 'http://x'); } catch { return plain(400); }
+  const parts = u.pathname.split('/').filter(Boolean).map(x => { try { return decodeURIComponent(x); } catch { return x; } });
+  const A = Buffer.from(parts[0] || ''), B = Buffer.from(share.token);
+  if (A.length !== B.length || !crypto.timingSafeEqual(A, B)) return plain(404, 'Not found'); // wrong or missing secret code
+  if (parts.length === 1 && !u.pathname.endsWith('/')) { res.writeHead(302, { Location: '/' + share.token + '/' }); return res.end(); }
+  share.last = Date.now();
+  const hdr = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
+  const ck = /(?:^|;\s*)qsid=([a-f0-9]{32})/.exec(req.headers.cookie || ''); let c = ck && share.clients.get(ck[1]);
+  if (!c) {
+    if (share.clients.size >= 30) return plain(429, 'Too many devices');
+    c = { id: crypto.randomBytes(16).toString('hex'), ip: ip.replace(/^::ffff:/, ''), name: devName(String(req.headers['user-agent'] || '').slice(0, 300)), state: shCfg().ask === false ? 'allowed' : 'pending' };
+    share.clients.set(c.id, c);
+    hdr['Set-Cookie'] = `qsid=${c.id}; Path=/${share.token}/; HttpOnly; SameSite=Strict; Max-Age=86400`;
+    shPush(); if (c.state === 'pending') shNotify('A phone wants to connect', `${c.name} (${c.ip}) – open Quark > File Share to allow it`);
+  }
+  const json = (code, o) => { res.writeHead(code, { ...hdr, 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+  const seg = parts[1] || '';
+  if (!seg && req.method === 'GET') {
+    try { shPage = shPage || fs.readFileSync(path.join(__dirname, 'sharepage.html')); } catch { return plain(500); }
+    res.writeHead(200, { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'" });
+    return res.end(shPage);
+  }
+  if (seg === 'api' && parts[2] === 'status') return json(200, { state: c.state === 'blocked' ? 'denied' : c.state });
+  if (c.state !== 'allowed') return json(403, { error: 'not allowed' });
+  if (seg === 'api' && parts[2] === 'files') return json(200, { files: [...share.files.values()].map(f => ({ id: f.id, name: f.name, size: f.size })) });
+  if (seg === 'dl' && req.method === 'GET') return shSend(req, res, parts[2], hdr);
+  if (seg === 'up' && req.method === 'POST') return shReceive(req, res, c, u, hdr);
+  plain(404);
+}
+function shSend(req, res, id, hdr) {
+  const f = share.files.get(String(id)); let st; try { st = f && fs.statSync(f.path); } catch {}
+  if (!f || !st || !st.isFile()) { res.writeHead(404, hdr); return res.end(); }
+  const ascii = f.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const disp = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(f.name).replace(/'/g, '%27')}`;
+  if (st.size === 0) { res.writeHead(200, { ...hdr, 'Content-Type': 'application/octet-stream', 'Content-Length': 0, 'Content-Disposition': disp }); return res.end(); }
+  let start = 0, end = st.size - 1, code = 200;
+  const r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (r && (r[1] || r[2])) {
+    if (r[1]) { start = +r[1]; if (r[2]) end = Math.min(+r[2], end); } else start = Math.max(0, st.size - +r[2]);
+    if (start > end || start >= st.size) { res.writeHead(416, { ...hdr, 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+    code = 206;
+  }
+  res.writeHead(code, { ...hdr, 'Content-Type': 'application/octet-stream', 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', 'Content-Disposition': disp, ...(code === 206 ? { 'Content-Range': `bytes ${start}-${end}/${st.size}` } : {}) });
+  if (start === 0 && code === 200) { f.dl++; shPushSoon(); }
+  shPipe(fs.createReadStream(f.path, { start, end }), res, () => {});
+}
+function shReceive(req, res, c, u, hdr) {
+  const dir = recvDir(); try { fs.mkdirSync(dir, { recursive: true }); } catch { res.writeHead(500, hdr); return res.end(); }
+  const dest = uniquePath(dir, safeName(u.searchParams.get('name')));
+  const up = { id: crypto.randomBytes(6).toString('hex'), name: path.basename(dest), path: dest, got: 0, total: +req.headers['content-length'] || 0, state: 'receiving', from: c.name };
+  const out = fs.createWriteStream(dest, { flags: 'wx' }); let opened = false; out.on('open', () => { opened = true; });
+  share.uploads.set(up.id, up); shPush();
+  req.on('data', ch => { up.got += ch.length; share.last = Date.now(); shPushSoon(); });
+  shPipe(req, out, err => {
+    const reply = (code, o) => { if (!res.writableEnded && !res.destroyed) { res.writeHead(code, { ...hdr, 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); } };
+    if (err) { up.state = 'failed'; if (opened) fs.rm(dest, { force: true }, () => {}); reply(500, { ok: false }); }
+    else { up.state = 'done'; up.total = up.got; reply(200, { ok: true }); shNotify('Received from ' + c.name, up.name); }
+    shPush();
+  });
+}
+function shAddFiles(paths) {
+  for (const p0 of paths) {
+    if (share.files.size >= 300) break;
+    const p = path.resolve(String(p0)); let st; try { st = fs.statSync(p); } catch { continue; }
+    if (!st.isFile() || [...share.files.values()].some(f => f.path === p)) continue;
+    const id = crypto.randomBytes(6).toString('hex'); share.files.set(id, { id, path: p, name: path.basename(p), size: st.size, dl: 0 });
+  }
+  shPush();
+}
+async function shIpc(what, a, e) {
+  if (!e.sender.getURL().startsWith(SHARE_URL)) return {};               // only the File Share page may control sharing
+  try {
+    switch (what) {
+      case 'shState': return shState();
+      case 'shStart': await shStart(); shPush(); return shState();
+      case 'shStop': shStop(); return shState();
+      case 'shAddr': { if (share.srv && Number.isInteger(a) && a >= 0 && a < lanAddrs().length) { share.addrIdx = a; await shMakeUrl(); } return shState(); }
+      case 'shAsk': shCfg().ask = !!a; settings.save(); return shState();
+      case 'shAdd': { const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'] }); if (!r.canceled) shAddFiles(r.filePaths); return shState(); }
+      case 'shAddPaths': if (share.srv && Array.isArray(a)) shAddFiles(a); return shState();
+      case 'shRemove': share.files.delete(String(a)); shPush(); return shState();
+      case 'shAllow': { const c = share.clients.get(String(a && a.id)); if (c) c.state = a.ok ? 'allowed' : 'blocked'; shPush(); return shState(); }
+      case 'shOpen': case 'shShow': {
+        const up = share.uploads.get(String(a)); const inDir = up && path.resolve(up.path).startsWith(path.resolve(recvDir()));
+        if (up && up.state === 'done' && inDir && fs.existsSync(up.path)) { if (what === 'shShow') shell.showItemInFolder(up.path); else if (!RISKY_OPEN.test(up.name)) shell.openPath(up.path); }
+        return {};
+      }
+      case 'shFolder': try { fs.mkdirSync(recvDir(), { recursive: true }); } catch {} shell.openPath(recvDir()); return {};
+    }
+  } catch (err) { return { error: String(err.message || err) }; }
+}
+function openShare() {
+  const t = tabs.find(x => x.view.webContents.getURL().startsWith(SHARE_URL));
+  if (openPanel) showPanel(null);
+  if (t) switchTab(t.id); else newTab(SHARE_URL, { profile: 'default' });
+}
+
 /* ---------- Session restore: reopen the tabs that were open last time ---------- */
 let sessionReady = false, sesTimer = null;
 const sessionFile = () => path.join(app.getPath('userData'), 'session.json');
@@ -1457,9 +1685,32 @@ function suggest(q, pid) {
   searches.filter(x => x.q.toLowerCase().includes(lq)).slice(0, 3).forEach(x => add('search', x.q, '', 's:' + x.q.toLowerCase()));
   return out;
 }
-const sg = { win: null, ready: false, list: [], sel: -1, rect: null };
+const sgNet = new Map(); // typed text -> { t, list }  (kept for a minute so retyping is instant)
+const looksLikeUrl = q => /^[a-z][\w+.-]*:\/\//i.test(q) || q.includes('/') || /^\S+\.\S{2,}$/.test(q) || /^\d{1,3}(\.\d{1,3}){3}/.test(q);
+async function onlineSuggest(q) { // what Google suggests for this text; never sent for addresses, and only if the person left it on
+  q = String(q || '').trim();
+  const st = settings.get();
+  if (!q || q.length > 100 || st.suggest === false || st.suggestNet === false || looksLikeUrl(q)) return [];
+  const key = q.toLowerCase(), c = sgNet.get(key);
+  if (c && Date.now() - c.t < 60000) return c.list;
+  try {
+    const base = (testMode() && process.env.SH_SUGGEST_URL) || 'https://suggestqueries.google.com/complete/search';
+    const r = await eNet.fetch(`${base}?client=firefox&hl=${encodeURIComponent(app.getLocale() || 'en')}&q=${encodeURIComponent(q)}`, { signal: AbortSignal.timeout(2500) });
+    if (!r.ok) return [];
+    const j = JSON.parse(new TextDecoder('utf-8').decode(await r.arrayBuffer()));
+    const list = (Array.isArray(j) && Array.isArray(j[1]) ? j[1] : []).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().slice(0, 140)).slice(0, 8);
+    sgNet.set(key, { t: Date.now(), list }); if (sgNet.size > 200) sgNet.delete(sgNet.keys().next().value);
+    return list;
+  } catch { return []; }
+}
+function mergeSg(local, online, q) { // a few of your own matches first, then the web's suggestions
+  const out = local.slice(0, 3), seen = new Set(out.map(x => (x.type === 'search' ? x.text : x.sub || x.text).toLowerCase())), lq = q.trim().toLowerCase();
+  for (const t of online) { if (out.length >= 8) break; const k = t.toLowerCase(); if (k === lq || seen.has(k)) continue; seen.add(k); out.push({ type: 'search', text: t, sub: '' }); }
+  return out;
+}
+const sg = { win: null, ready: false, list: [], sel: -1, rect: null, q: '', tm: 0 };
 const sgSend = () => { if (sg.win && !sg.win.isDestroyed() && sg.ready) sg.win.webContents.send('msg', { type: 'sg', list: sg.list, sel: sg.sel }); };
-function sgHide() { sg.list = []; sg.sel = -1; if (sg.win && !sg.win.isDestroyed() && sg.win.isVisible()) sg.win.hide(); }
+function sgHide() { sg.list = []; sg.sel = -1; sg.q = ''; clearTimeout(sg.tm); if (sg.win && !sg.win.isDestroyed() && sg.win.isVisible()) sg.win.hide(); }
 function sgUpdate() {
   if (!sg.list.length || !sg.rect || !win || win.isDestroyed()) return sgHide();
   if (!sg.win || sg.win.isDestroyed()) {
@@ -1489,6 +1740,7 @@ function showPanel(id) {
 function togglePanel(id) {
   if (id === 'livetv') { openLiveTv(); return; }
   if (id === 'phone') { openPhone(); return; }
+  if (id === 'share') { openShare(); return; }
   if (openPanel === id) return showPanel(null);
   const it = side().find(s => s.id === id); if (!it) return;
   if (!panels[id]) {
@@ -1530,7 +1782,7 @@ function removeSide(id) {
 function sideMenu(id) {
   const it = side().find(s => s.id === id); if (!it) return;
   Menu.buildFromTemplate([
-    { label: 'Open in new tab', click: () => (id === 'livetv' ? openLiveTv() : id === 'phone' ? openPhone() : newTab(it.url)) },
+    { label: 'Open in new tab', click: () => (id === 'livetv' ? openLiveTv() : id === 'phone' ? openPhone() : id === 'share' ? openShare() : newTab(it.url)) },
     { label: 'Remove from sidebar', click: () => removeSide(id) }
   ]).popup({ window: win });
 }
@@ -1669,7 +1921,15 @@ ipcMain.on('cmd', (e, c, a) => {
     case 'sg': {
       if (settings.get().suggest === false || !a || !a.rect || !isFinite(a.rect.x + a.rect.y + a.rect.w + a.rect.h)) { sgHide(); break; }
       sg.rect = { x: +a.rect.x, y: +a.rect.y, w: +a.rect.w, h: +a.rect.h };
-      sg.list = suggest(a.q, tab()?.profile || 'default'); sg.sel = -1; sgUpdate(); break;
+      const q = String(a.q || ''), pid = tab()?.profile || 'default';
+      sg.list = suggest(q, pid); sg.sel = -1; sgUpdate(); // (an empty list hides the popup, which also resets sg.q, so set it afterwards)
+      sg.q = q; clearTimeout(sg.tm);
+      if (q.trim()) sg.tm = setTimeout(async () => { // then add what the web suggests
+        const on = await onlineSuggest(q);
+        if (!on.length || sg.q !== q || !sg.rect) return;
+        sg.list = mergeSg(suggest(q, pid), on, q); sgUpdate();
+      }, 120);
+      break;
     }
     case 'sgMove': {
       const n = sg.list.length; if (!n) break;
@@ -1694,6 +1954,7 @@ ipcMain.on('cmd', (e, c, a) => {
     case 'pfNew': addDialog('profile'); break;
     case 'checkUpdates': checkUpdates(true); break;
     case 'ltStage': { const t = tabs.find(x => x.view.webContents.id === e.sender.id); if (t && a && isFinite(a.x + a.y + a.w + a.h)) { live.tabId = t.id; live.rect = +a.w > 2 && +a.h > 2 ? { x: +a.x, y: +a.y, w: +a.w, h: +a.h } : null; placeLive(); } break; }
+    case 'ltNext': liveNext(); break;
     case 'ltCtl': {
       const k = a && a.k;
       if (k === 'pause') mpvSend(['cycle', 'pause']).catch(() => {});
@@ -1755,14 +2016,18 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltInit': { const t = tabs.find(x => x.view.webContents.id === e.sender.id); if (t) live.tabId = t.id; placeLive(); return { mpv: fs.existsSync(toolPath('mpv')), sources: liveCfg().sources.map(s => ({ id: s.id, name: s.name, type: s.type })), separate: !!liveCfg().separate, st: { ...live.st, fs: live.fs } }; }
     case 'ltInstall': return (async () => { try { await installMpv((got, total) => sendLt({ type: 'lt-install', got, total })); return {}; } catch (err) { return { error: String(err.message || err) }; } })();
     case 'ltAdd': return liveAdd(a && a.url, a && a.name).then(r => r, err => ({ error: String(err.message || err) }));
-    case 'ltRemove': { const L = liveCfg(); L.sources = L.sources.filter(x => x.id !== a); delete liveCache[a]; try { fs.rmSync(path.join(liveDir(), a + '.json'), { force: true }); } catch {} settings.save(); break; }
+    case 'ltRemove': { const L = liveCfg(), gone = L.sources.find(x => x.id === a); if (gone && LIVE_DEFAULTS.some(d => d.host === hostOf(gone.url))) (L.dropped ||= []).push(hostOf(gone.url)); L.sources = L.sources.filter(x => x.id !== a); delete liveCache[a]; try { fs.rmSync(path.join(liveDir(), a + '.json'), { force: true }); } catch {} settings.save(); break; }
     case 'ltRefresh': return liveLoad(liveCfg().sources.find(x => x.id === a) || {}, true).then(l => ({ count: l.length }), err => ({ error: String(err.message || err) }));
     case 'ltChannels': return liveList(a && a.src, a || {}).catch(err => ({ error: String(err.message || err), total: 0, all: 0, groups: [], items: [] }));
     case 'ltFav': { const k = a.src + '|' + a.k, F = liveCfg().favs, i = F.indexOf(k); if (i >= 0) F.splice(i, 1); else F.push(k); settings.save(); break; }
     case 'ltPlay': return livePlay(a && a.src, a && a.k).then(() => ({}), err => { live.st.error = String(err.message || err); livePush(); return { error: live.st.error }; });
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
     case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': return phHandle(what, a);
+    case 'shState': case 'shStart': case 'shStop': case 'shAddr': case 'shAsk': case 'shAdd': case 'shAddPaths': case 'shRemove': case 'shAllow': case 'shOpen': case 'shShow': case 'shFolder': return shIpc(what, a, e);
     case 'suggest': return suggest(a, pf(e));
+    case 'suggestMore': { const q = String(a || ''), p = pf(e); return onlineSuggest(q).then(on => (on.length ? mergeSg(suggest(q, p), on, q) : [])); }
+    case 'getSuggestNet': return settings.get().suggestNet !== false;
+    case 'setSuggestNet': settings.get().suggestNet = !!a; settings.save(); break;
     case 'recentSearches': return settings.get().suggest === false ? [] : searchOf(pf(e)).get().slice(0, 6).map(x => ({ type: 'search', text: x.q, sub: '' }));
     case 'getStartup': return settings.get().startup || 'continue';
     case 'setStartup': settings.get().startup = a === 'new' ? 'new' : 'continue'; settings.save(); break;

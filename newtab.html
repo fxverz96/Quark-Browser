@@ -42,7 +42,11 @@ function drawSg() {
   sg.hidden = !list.length;
   sg.innerHTML = list.map((x, i) => `<div class="r${i === sel ? ' on' : ''}" data-i="${i}"><span class="ic">${IC[x.type] || '🔍'}</span><div class="tx"><b>${esc(x.text)}</b>${x.sub ? `<small>${esc(x.sub)}</small>` : ''}</div></div>`).join('');
 }
-async function ask() { typed = q.value; list = typed.trim() ? await hub.data('suggest', typed) : await hub.data('recentSearches'); sel = -1; drawSg(); }
+async function ask() {
+  const t = q.value; typed = t;
+  list = t.trim() ? await hub.data('suggest', t) : await hub.data('recentSearches'); sel = -1; drawSg();
+  if (t.trim()) { const more = await hub.data('suggestMore', t); if (q.value === t && sel === -1 && more && more.length) { list = more; drawSg(); } } // then add what the web suggests
+}
 q.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(ask, 60); });
 q.addEventListener('focus', () => { if (!q.value.trim()) ask(); });
 q.addEventListener('keydown', e => {

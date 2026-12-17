@@ -1,7 +1,7 @@
 {
   "name": "quark-browser",
   "productName": "Quark",
-  "version": "1.0.12",
+  "version": "1.0.15",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -81,7 +81,8 @@
     "@ghostery/adblocker-electron": "^2.20.3",
     "electron-chrome-extensions": "^4.10.0",
     "electron-chrome-web-store": "^0.13.0",
-    "electron-updater": "^6.8.11"
+    "electron-updater": "^6.8.11",
+    "qrcode": "^1.5.4"
   },
   "description": "Quark - a fast, private desktop browser",
   "author": "Quark"
