@@ -1307,14 +1307,16 @@ function parseDevices(t) {
   }
   return list;
 }
-function parseMdns(t) {
-  const o = { pairing: [], connect: [] };
+function parseMdnsFull(t) { // [{ name, type: 'pairing' | 'connect', hp }]
+  const out = [];
   for (const l of String(t).split(/\r?\n/)) {
     const hp = (/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\s*$/.exec(l) || [])[1]; if (!hp) continue;
-    if (l.includes('_adb-tls-pairing')) o.pairing.push(hp); else if (l.includes('_adb-tls-connect')) o.connect.push(hp);
+    const type = l.includes('_adb-tls-pairing') ? 'pairing' : l.includes('_adb-tls-connect') ? 'connect' : ''; if (!type) continue;
+    out.push({ name: l.trim().split(/\s+/)[0], type, hp });
   }
-  return o;
+  return out;
 }
+function parseMdns(t) { const o = { pairing: [], connect: [] }; for (const e of parseMdnsFull(t)) o[e.type].push(e.hp); return o; }
 function friendlyAdb(t) {
   t = String(t || '');
   if (/unauthorized/i.test(t)) return 'Allow USB debugging on your phone (tap "Allow"), then try again.';
@@ -1340,62 +1342,118 @@ async function installScrcpy(report) {
 const sendPh = m => { const t = tabs.find(x => !x.view.webContents.isDestroyed() && x.view.webContents.getURL().startsWith(PHONE_URL)); if (t) t.view.webContents.send('msg', m); };
 const phRemember = (hp, model) => { const L = phCfg().saved; if (!L.some(x => x.hp === hp)) { L.unshift({ hp, model: model || '' }); L.length = Math.min(L.length, 8); settings.save(); } };
 
-const mirrors = new Map(); // serial -> { proc, state: starting|running|reconnecting, tries, error, userStop, opts, wifi }
-const mirrorState = () => { const o = {}; for (const [s, m] of mirrors) o[s] = { state: m.state, tries: m.tries, error: m.error || '' }; return o; };
+const mirrors = new Map(); // current serial -> { serial, proc, state: starting|running|reconnecting|stopped, tries, error, reason, log, userStop, opts, wifi }
+const mirrorState = () => { const o = {}; for (const [s, m] of mirrors) o[s] = { state: m.state, tries: m.tries, error: m.error || '', reason: m.reason || '', log: m.state === 'running' ? '' : String(m.log || '').slice(-700) }; return o; };
 const phPush = () => sendPh({ type: 'ph', mirrors: mirrorState() });
+const isWifiSerial = s => /^[\d.]+:\d+$/.test(s) || /^adb-/.test(s);
+function reasonOf(log) { // a plain-language reason for the person (the raw text is kept under "Details")
+  const t = String(log || '');
+  if (/unauthorized/i.test(t)) return 'the phone has not allowed USB debugging';
+  if (/Could not find any ADB device|device .* not found|no devices/i.test(t)) return 'the computer lost sight of the phone';
+  if (/Server connection failed|Connection reset|Broken pipe|Device disconnected|Connection closed|End of file|EOF/i.test(t)) return 'the connection to the phone was lost';
+  if (/encoder|MediaCodec|Could not open video|configure/i.test(t)) return "the phone's video encoder failed (try Quality: Smooth)";
+  if (/timed? ?out/i.test(t)) return 'the phone stopped answering (weak Wi-Fi?)';
+  const line = t.split(/\r?\n/).reverse().find(l => /ERROR|WARN/.test(l));
+  return line ? line.replace(/^.*?(ERROR|WARN):\s*/, '').trim().slice(0, 120) : 'the connection ended';
+}
 function mirrorStart(serial, o) {
   if (!/^[\w.:-]+$/.test(serial)) throw new Error('Bad device');
   if (!phInstalled()) throw new Error('Phone Mirror is not installed yet');
   const prev = mirrors.get(serial); if (prev && prev.state !== 'stopped') return;
-  const m = { proc: null, state: 'starting', tries: 0, error: '', userStop: false, opts: o || {}, wifi: /^[\d.]+:\d+$/.test(serial) };
-  mirrors.set(serial, m); phPush(); mirrorRun(serial, m);
+  const m = { serial, proc: null, state: 'starting', tries: 0, error: '', reason: '', log: '', userStop: false, opts: o || {}, wifi: isWifiSerial(serial) };
+  mirrors.set(serial, m); phPush(); mirrorRun(m);
 }
 function mirrorStop(serial) {
   const m = mirrors.get(serial); if (!m) return;
   m.userStop = true;
-  if (m.proc) { try { m.proc.kill(); } catch {} } else { mirrors.delete(serial); phPush(); }
+  if (m.proc) { try { m.proc.kill(); } catch {} } else { mirrors.delete(m.serial); phPush(); }
 }
 const phStopAll = () => { for (const s of [...mirrors.keys()]) mirrorStop(s); };
-function mirrorEnd(serial, m, error) { mirrors.delete(serial); if (error) { m.error = error; mirrors.set(serial, { ...m, state: 'stopped' }); } phPush(); }
-function mirrorRun(serial, m) {
-  const model = (lastDevices.find(d => d.serial === serial) || {}).model || 'Phone';
-  const args = ['-s', serial, '--no-audio', '--stay-awake', '--video-bit-rate', '8M', '--window-title', 'Phone Mirror - ' + model];
+function mirrorEnd(m, error) { mirrors.delete(m.serial); if (error) { m.error = error; m.state = 'stopped'; mirrors.set(m.serial, m); } phPush(); }
+function rekey(m, serial) { mirrors.delete(m.serial); m.serial = serial; m.wifi = true; mirrors.set(serial, m); phPush(); }
+function mirrorRun(m) {
+  const serial = m.serial, model = (lastDevices.find(d => d.serial === serial) || {}).model || 'Phone';
+  const q = m.opts.quality || 'auto'; // Wi-Fi carries less than a cable: a lighter picture drops out much less
+  const [br, ms, fps] = q === 'smooth' ? ['3M', 1024, 30] : q === 'sharp' ? ['8M', 1920, 60] : (m.wifi ? ['4M', 1280, 30] : ['8M', 1600, 60]);
+  const args = ['-s', serial, '--no-audio', '--stay-awake', '--video-bit-rate', br, '--max-size', String(ms), '--max-fps', String(fps), '--window-title', 'Phone Mirror - ' + model];
   if (m.opts.screenOff) args.push('--turn-screen-off');
   if (m.opts.onTop) args.push('--always-on-top');
   if (m.opts.touches) args.push('--show-touches');
   const t0 = Date.now(); let log = '', proc;
-  try { proc = spawn(toolPath('scrcpy'), args, { env: adbEnv(), windowsHide: false }); } catch (err) { return mirrorEnd(serial, m, String(err.message || err)); }
-  m.proc = proc;
-  const mark = () => { if (m.proc === proc && m.state !== 'running') { m.state = 'running'; m.error = ''; phPush(); } };
+  try { proc = spawn(toolPath('scrcpy'), args, { env: adbEnv(), windowsHide: false }); } catch (err) { return mirrorEnd(m, String(err.message || err)); }
+  m.proc = proc; m.state = m.state === 'reconnecting' ? 'starting' : m.state;
+  const mark = () => { if (m.proc === proc && m.state !== 'running') { m.state = 'running'; m.error = ''; m.reason = ''; phPush(); } };
   const timer = setTimeout(mark, phWait(4000));
-  const onData = d => { log = (log + d).slice(-4000); if (/Renderer:|Texture:|Device:/.test(log)) mark(); };
+  const onData = d => { log = (log + d).slice(-4000); m.log = log; if (/Renderer:|Texture:|Device:/.test(log)) mark(); };
   proc.stdout.on('data', onData); proc.stderr.on('data', onData);
-  proc.on('error', err => { log += String(err.message || err); });
+  proc.on('error', err => { log += String(err.message || err); m.log = log; });
   proc.on('exit', async code => { // 'exit' (not 'close'): adb's background server can keep the output pipes open after scrcpy has ended
     clearTimeout(timer); m.proc = null;
     await new Promise(r => setTimeout(r, 150)); // let the last lines of output arrive
-    if (m.userStop) { mirrors.delete(serial); return phPush(); }
-    if (code === 0) { mirrors.delete(serial); return phPush(); }     // window closed by the user
+    if (m.userStop) { mirrors.delete(m.serial); return phPush(); }
+    if (code === 0) { mirrors.delete(m.serial); return phPush(); }   // window closed by the user
     if (Date.now() - t0 > 20000) m.tries = 0;                         // it worked for a while, so start counting again
-    if (/unauthorized/i.test(log)) return mirrorEnd(serial, m, friendlyAdb('unauthorized'));
-    if (++m.tries > 5) return mirrorEnd(serial, m, friendlyAdb(log) + ' (gave up after 5 tries)');
+    m.log = log; m.reason = reasonOf(log);
+    if (/unauthorized/i.test(log)) return mirrorEnd(m, friendlyAdb('unauthorized'));
+    if (++m.tries > 5) return mirrorEnd(m, `It kept disconnecting: ${m.reason}. Gave up after 5 tries.`);
     m.state = 'reconnecting'; phPush();
-    const ok = await phReconnect(serial, m);
-    if (m.userStop) { mirrors.delete(serial); return phPush(); }
-    if (!ok) { if (m.error) return mirrorEnd(serial, m, m.error); }
-    mirrorRun(serial, m);
+    const ok = await phReconnect(m);
+    if (m.userStop) { mirrors.delete(m.serial); return phPush(); }
+    if (!ok) return mirrorEnd(m, m.error || `The phone did not come back within a minute (${m.reason}). Check the Wi-Fi or cable, then press Mirror again.`);
+    mirrorRun(m);
   });
 }
-async function phReconnect(serial, m) {
-  for (let i = 0; i < 12 && !m.userStop; i++) {
+async function phReconnect(m) { // wait (up to ~1 minute) for the phone to come back; follow it if Wireless debugging changed its port
+  for (let i = 0; i < 30 && !m.userStop; i++) {
     await new Promise(r => setTimeout(r, phWait(i ? 2000 : 1200)));
-    if (m.wifi) await adb(['connect', serial], 8000);
+    const host = (/^([\d.]+):\d+$/.exec(m.serial) || [])[1];
+    if (host) {
+      await adb(['connect', m.serial], 8000);
+      if (i % 3 === 2) {
+        const f = parseMdnsFull((await adb(['mdns', 'services'], 8000)).text).find(x => x.type === 'connect' && x.hp.startsWith(host + ':') && x.hp !== m.serial);
+        if (f) { const r = await adb(['connect', f.hp], 8000); if (/connected to/i.test(r.text) && !/cannot|failed|unable/i.test(r.text)) rekey(m, f.hp); }
+      }
+    }
     const r = await adb(['devices', '-l'], 8000); lastDevices = parseDevices(r.out);
-    const d = lastDevices.find(x => x.serial === serial);
+    const d = lastDevices.find(x => x.serial === m.serial);
     if (d && d.state === 'device') return true;
     if (d && d.state === 'unauthorized') { m.error = friendlyAdb('unauthorized'); return false; }
   }
   return false;
+}
+/* QR pairing: the phone scans a code made here (Developer options > Wireless debugging > Pair device with QR code),
+   then shows itself on the network under the name inside the code; we pair with the code's password and connect. */
+let phQr = null;
+async function phQrStart() {
+  const name = 'quark-' + crypto.randomBytes(4).toString('hex'), pass = crypto.randomBytes(12).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 12).padEnd(12, 'x');
+  const payload = `WIFI:T:ADB;S:${name};P:${pass};;`;
+  phQr = { name, pass, t0: Date.now(), state: 'waiting', msg: '', busy: false };
+  return { qr: await require('qrcode').toDataURL(payload, { margin: 2, width: 420, errorCorrectionLevel: 'M' }), payload };
+}
+async function phQrPoll() {
+  const q = phQr; if (!q) return { state: 'none' };
+  if (q.state === 'done' || q.state === 'error') return { state: q.state, msg: q.msg };
+  if (Date.now() - q.t0 > 180000) { q.state = 'error'; q.msg = 'The QR code expired. Press “Show QR code” to make a new one.'; return { state: q.state, msg: q.msg }; }
+  if (q.busy) return { state: q.state };
+  q.busy = true;
+  try {
+    const all = parseMdnsFull((await adb(['mdns', 'services'], 8000)).text);
+    if (q.state === 'waiting') {
+      const p = all.find(x => x.type === 'pairing' && x.name === q.name);
+      if (p) {
+        q.state = 'pairing';
+        const r = await adb(['pair', p.hp, q.pass], 25000);
+        if (/Successfully paired/i.test(r.text)) { q.state = 'connecting'; q.host = p.hp.split(':')[0]; q.tc = Date.now(); }
+        else { q.state = 'error'; q.msg = 'Pairing failed. Press “Show QR code” and scan the new code. ' + friendlyAdb(r.text); }
+      }
+    }
+    if (q.state === 'connecting') {
+      const c = all.find(x => x.type === 'connect' && x.hp.startsWith(q.host + ':'));
+      if (c) { const r = await adb(['connect', c.hp], 12000); if (/(connected to|already connected)/i.test(r.text) && !/cannot|failed|unable/i.test(r.text)) { q.state = 'done'; q.msg = c.hp; } }
+      else if (Date.now() - q.tc > 20000) { q.state = 'error'; q.msg = 'Paired, but the phone did not appear for connecting. Open Wireless debugging on the phone and use the address shown there (Wi-Fi without QR, step 4).'; }
+    }
+  } finally { q.busy = false; }
+  return { state: q.state, msg: q.msg };
 }
 async function phUsbWifi(serial) {
   if (!/^[\w.-]+$/.test(serial)) throw new Error('Bad device');
@@ -1436,7 +1494,10 @@ async function phHandle(what, a) {
         return /(connected to|already connected)/i.test(r.text) && !/cannot|failed|unable/i.test(r.text) ? { ok: true } : { error: friendlyAdb(r.text) };
       }
       case 'phUsbWifi': return { ok: true, hp: await phUsbWifi(String(a)) };
-      case 'phStart': mirrorStart(String(a.serial), { screenOff: !!a.screenOff, onTop: !!a.onTop, touches: !!a.touches }); return {};
+      case 'phStart': mirrorStart(String(a.serial), { screenOff: !!a.screenOff, onTop: !!a.onTop, touches: !!a.touches, quality: ['auto', 'smooth', 'sharp'].includes(a.quality) ? a.quality : 'auto' }); return {};
+      case 'phQrStart': return await phQrStart();
+      case 'phQrPoll': return await phQrPoll();
+      case 'phQrStop': phQr = null; return {};
       case 'phStop': mirrorStop(String(a)); return {};
       case 'phForget': phCfg().saved = phCfg().saved.filter(x => x.hp !== a); settings.save(); return { saved: phCfg().saved };
     }
@@ -2022,7 +2083,7 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltFav': { const k = a.src + '|' + a.k, F = liveCfg().favs, i = F.indexOf(k); if (i >= 0) F.splice(i, 1); else F.push(k); settings.save(); break; }
     case 'ltPlay': return livePlay(a && a.src, a && a.k).then(() => ({}), err => { live.st.error = String(err.message || err); livePush(); return { error: live.st.error }; });
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
-    case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': return phHandle(what, a);
+    case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': case 'phQrStart': case 'phQrPoll': case 'phQrStop': return phHandle(what, a);
     case 'shState': case 'shStart': case 'shStop': case 'shAddr': case 'shAsk': case 'shAdd': case 'shAddPaths': case 'shRemove': case 'shAllow': case 'shOpen': case 'shShow': case 'shFolder': return shIpc(what, a, e);
     case 'suggest': return suggest(a, pf(e));
     case 'suggestMore': { const q = String(a || ''), p = pf(e); return onlineSuggest(q).then(on => (on.length ? mergeSg(suggest(q, p), on, q) : [])); }
