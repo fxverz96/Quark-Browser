@@ -1289,7 +1289,7 @@ const phWait = ms => (testMode() && process.env.SH_PH_FAST ? 30 : ms);
 const HP = /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/;
 let adbUsed = false, lastDevices = [];
 // Quark uses its own adb server port so it never fights with another adb on this computer
-const adbEnv = () => ({ ...process.env, ANDROID_ADB_SERVER_PORT: '5038', ADB: toolPath('adb'), PATH: path.dirname(toolPath('adb')) + path.delimiter + (process.env.PATH || '') });
+const adbEnv = () => ({ ...process.env, ANDROID_ADB_SERVER_PORT: '5038', ADB_MDNS_OPENSCREEN: '1', ADB: toolPath('adb'), PATH: path.dirname(toolPath('adb')) + path.delimiter + (process.env.PATH || '') });
 const adb = (args, ms = 15000) => new Promise(res => {
   adbUsed = true;
   execFile(toolPath('adb'), args, { env: adbEnv(), windowsHide: true, timeout: ms, maxBuffer: 1 << 22 }, (err, out, er) => {
@@ -1424,7 +1424,26 @@ async function phReconnect(m) { // wait (up to ~1 minute) for the phone to come 
 /* QR pairing: the phone scans a code made here (Developer options > Wireless debugging > Pair device with QR code),
    then shows itself on the network under the name inside the code; we pair with the code's password and connect. */
 let phQr = null;
+let adbFresh = false;
+async function adbEnsureFresh() { // a leftover adb server (from an older run) would keep the old settings: restart our private one once
+  if (adbFresh || mirrors.size) return; adbFresh = true; await adb(['kill-server'], 6000);
+}
+// Windows Firewall: adb needs to *receive* the phone's announcements (UDP, mDNS). One click with the Windows permission prompt adds a rule for adb.exe only.
+const FW_NAME = 'Quark adb (Phone Mirror)';
+function firewallScript(adbPath) {
+  const q = x => String(x).replace(/'/g, "''");
+  const args = `advfirewall firewall add rule name="${FW_NAME}" dir=in action=allow program="${adbPath}" enable=yes profile=private,public protocol=UDP`;
+  return `Start-Process -FilePath netsh -ArgumentList '${q(args)}' -Verb RunAs -Wait -WindowStyle Hidden`;
+}
+const fwRuleExists = () => new Promise(res => { if (process.platform !== 'win32') return res(null); execFile('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=' + FW_NAME], { windowsHide: true, timeout: 8000 }, (err, out) => res(!err && /Rule Name/i.test(String(out)))); });
+async function phDiag() {
+  const ver = (await adb(['version'], 8000)).text.split(/\r?\n/).filter(Boolean).slice(0, 2).join(' · ');
+  const chk = (await adb(['mdns', 'check'], 8000)).text.split(/\r?\n/).filter(Boolean).slice(0, 2).join(' · ');
+  const svc = parseMdnsFull((await adb(['mdns', 'services'], 8000)).text);
+  return { version: ver, mdns: chk, services: svc.map(x => `${x.type}: ${x.name} (${x.hp})`), firewall: await fwRuleExists() };
+}
 async function phQrStart() {
+  await adbEnsureFresh();
   const name = 'quark-' + crypto.randomBytes(4).toString('hex'), pass = crypto.randomBytes(12).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 12).padEnd(12, 'x');
   const payload = `WIFI:T:ADB;S:${name};P:${pass};;`;
   phQr = { name, pass, t0: Date.now(), state: 'waiting', msg: '', busy: false };
@@ -1437,7 +1456,7 @@ async function phQrPoll() {
   if (q.busy) return { state: q.state };
   q.busy = true;
   try {
-    const all = parseMdnsFull((await adb(['mdns', 'services'], 8000)).text);
+    const all = parseMdnsFull((await adb(['mdns', 'services'], 8000)).text); q.seen = all.length;
     if (q.state === 'waiting') {
       const p = all.find(x => x.type === 'pairing' && x.name === q.name);
       if (p) {
@@ -1448,12 +1467,17 @@ async function phQrPoll() {
       }
     }
     if (q.state === 'connecting') {
-      const c = all.find(x => x.type === 'connect' && x.hp.startsWith(q.host + ':'));
-      if (c) { const r = await adb(['connect', c.hp], 12000); if (/(connected to|already connected)/i.test(r.text) && !/cannot|failed|unable/i.test(r.text)) { q.state = 'done'; q.msg = c.hp; } }
-      else if (Date.now() - q.tc > 20000) { q.state = 'error'; q.msg = 'Paired, but the phone did not appear for connecting. Open Wireless debugging on the phone and use the address shown there (Wi-Fi without QR, step 4).'; }
+      // newer adb joins a freshly paired phone by itself: check the device list first
+      const dv = parseDevices((await adb(['devices', '-l'], 8000)).out).find(d => d.state === 'device' && (d.serial.startsWith(q.host + ':') || /^adb-.*_adb-tls-connect/.test(d.serial)));
+      if (dv) { q.state = 'done'; q.msg = dv.serial; }
+      else {
+        const cs = all.filter(x => x.type === 'connect' && x.hp.startsWith(q.host + ':')); // old entries may refuse: try them all
+        for (const c of cs) { const r = await adb(['connect', c.hp], 12000); if (/(connected to|already connected)/i.test(r.text) && !/cannot|failed|unable/i.test(r.text)) { q.state = 'done'; q.msg = c.hp; break; } }
+        if (q.state !== 'done' && Date.now() - q.tc > 40000) { q.state = 'error'; q.msg = 'Paired, but the phone did not appear for connecting. Open Wireless debugging on the phone and use the address shown there (Wi-Fi with a pairing code, step 4).'; }
+      }
     }
   } finally { q.busy = false; }
-  return { state: q.state, msg: q.msg };
+  return { state: q.state, msg: q.msg, seen: q.seen || 0 };
 }
 async function phUsbWifi(serial) {
   if (!/^[\w.-]+$/.test(serial)) throw new Error('Bad device');
@@ -1475,6 +1499,7 @@ async function phHandle(what, a) {
       case 'phInit': return { installed: phInstalled(), saved: phCfg().saved, mirrors: mirrorState() };
       case 'phInstall': await installScrcpy((got, total) => sendPh({ type: 'ph-install', got, total })); return {};
       case 'phDevices': {
+        if (phInstalled()) await adbEnsureFresh();
         if (!phInstalled()) return { devices: [], mirrors: {} };
         const r = await adb(['devices', '-l'], 10000); lastDevices = parseDevices(r.out);
         for (const d of lastDevices) if (d.state === 'device' && /:5555$/.test(d.serial)) phRemember(d.serial, d.model);
@@ -1496,6 +1521,14 @@ async function phHandle(what, a) {
       case 'phUsbWifi': return { ok: true, hp: await phUsbWifi(String(a)) };
       case 'phStart': mirrorStart(String(a.serial), { screenOff: !!a.screenOff, onTop: !!a.onTop, touches: !!a.touches, quality: ['auto', 'smooth', 'sharp'].includes(a.quality) ? a.quality : 'auto' }); return {};
       case 'phQrStart': return await phQrStart();
+      case 'phDiag': return phInstalled() ? await phDiag() : { error: 'Install Phone Mirror first' };
+      case 'phFirewall': {
+        const ps = firewallScript(toolPath('adb'));
+        if (process.platform !== 'win32') return testMode() ? { preview: ps } : { error: 'This is only needed on Windows' };
+        const r = await new Promise(res => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 90000 }, (err, o, e) => res({ err, text: String(o || '') + String(e || '') })));
+        if (r.err && /cancel/i.test(r.text + String(r.err.message))) return { error: 'You closed the Windows permission window, so nothing was changed.' };
+        return (await fwRuleExists()) ? { ok: true } : { error: 'Windows did not add the rule. Open Windows Security > Firewall > “Allow an app through firewall” and allow adb.exe.' };
+      }
       case 'phQrPoll': return await phQrPoll();
       case 'phQrStop': phQr = null; return {};
       case 'phStop': mirrorStop(String(a)); return {};
@@ -2083,7 +2116,7 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltFav': { const k = a.src + '|' + a.k, F = liveCfg().favs, i = F.indexOf(k); if (i >= 0) F.splice(i, 1); else F.push(k); settings.save(); break; }
     case 'ltPlay': return livePlay(a && a.src, a && a.k).then(() => ({}), err => { live.st.error = String(err.message || err); livePush(); return { error: live.st.error }; });
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
-    case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': case 'phQrStart': case 'phQrPoll': case 'phQrStop': return phHandle(what, a);
+    case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': case 'phQrStart': case 'phQrPoll': case 'phQrStop': case 'phDiag': case 'phFirewall': return phHandle(what, a);
     case 'shState': case 'shStart': case 'shStop': case 'shAddr': case 'shAsk': case 'shAdd': case 'shAddPaths': case 'shRemove': case 'shAllow': case 'shOpen': case 'shShow': case 'shFolder': return shIpc(what, a, e);
     case 'suggest': return suggest(a, pf(e));
     case 'suggestMore': { const q = String(a || ''), p = pf(e); return onlineSuggest(q).then(on => (on.length ? mergeSg(suggest(q, p), on, q) : [])); }

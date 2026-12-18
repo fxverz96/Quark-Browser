@@ -46,7 +46,7 @@ code{background:var(--hov);padding:1px 6px;border-radius:6px}
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const sid = s => 'dm-' + String(s).replace(/[^\w]/g, '_');
-let devs = [], mir = {}, saved = [], opts = { screenOff: false, onTop: false, touches: false, quality: 'auto' }, qrTm = 0;
+let devs = [], mir = {}, saved = [], opts = { screenOff: false, onTop: false, touches: false, quality: 'auto' }, qrTm = 0, qrPolls = 0;
 const setH = (el, h) => { if (el._h !== h) { el.innerHTML = h; el._h = h; } };
 const say = (id, t, bad, good) => { const e = $(id); if (e) { e.className = bad ? 'err' : good ? 'ok' : 'dim'; e.textContent = t; } };
 
@@ -70,7 +70,15 @@ function main() {
     <ol><li>Phone and computer must be on the <b>same Wi-Fi</b>.</li><li>On the phone open <b>Developer options → Wireless debugging</b>, turn it on, then tap <b>Pair device with QR code</b>.</li><li>Press the button below and point the phone’s camera at the code.</li></ol>
     <div class="row"><button class="go" id="qrBtn">Show QR code</button><button id="qrStop" hidden>Cancel</button></div>
     <div id="qrbox" hidden style="margin:10px 0"><img id="qrimg" alt="QR code" style="width:230px;height:230px;border-radius:12px;background:#fff"></div>
-    <small id="qrmsg"></small></details>
+    <small id="qrmsg"></small>
+    <div id="qrhelp" hidden class="card" style="background:var(--hov);margin:10px 0 0">
+      <b>The computer cannot see the phone yet.</b>
+      <ol><li><b>Windows Firewall</b> is the most common reason: it stops the connector (adb.exe) from hearing the phone. <button id="fwBtn" style="margin-left:6px">Allow adb in Windows Firewall</button><br><small id="fwmsg"></small></li>
+      <li>Phone and computer must be on the <b>same Wi-Fi</b> (not a guest network, and the router must not isolate devices).</li>
+      <li>Public or guest Wi-Fi often blocks this. Try connecting the computer to the <b>phone’s hotspot</b> instead.</li>
+      <li>Or use <b>option 3 (pairing code)</b> below: it does not need this.</li></ol>
+      <button id="diagBtn">Check connection</button><pre id="diag" style="white-space:pre-wrap;font-size:11px;color:var(--dim);margin-top:8px"></pre>
+    </div></details>
   <details class="card" id="wifi"><summary>3 · Wi-Fi with a pairing code (Android 11 or newer)</summary>
     <ol><li>Phone and computer must be on the <b>same Wi-Fi</b>.</li><li>Open <b>Developer options → Wireless debugging</b>, turn it on, then tap <b>Pair device with pairing code</b>.</li><li>Type the pairing address and the 6-digit code here:</li></ol>
     <div id="found" class="dim"></div>
@@ -86,7 +94,7 @@ function main() {
     <small>To send files to or from an iPhone, use <b>File Share</b> in the sidebar. It works in the iPhone’s browser, with nothing to install.</small></details>
   <div id="savedBox"></div>
   <p class="dim" style="margin-top:14px;line-height:1.6">If the mirror window closes because the connection dropped, Quark reconnects and reopens it by itself.</p>`;
-  $('pairBtn').onclick = pair; $('connBtn').onclick = connect; $('qrBtn').onclick = qrShow; $('qrStop').onclick = qrStop;
+  $('pairBtn').onclick = pair; $('connBtn').onclick = connect; $('qrBtn').onclick = qrShow; $('qrStop').onclick = qrStop; $('fwBtn').onclick = fwAllow; $('diagBtn').onclick = runDiag;
   $('wifi').addEventListener('toggle', poll);
   $('devs').addEventListener('click', devClick);
   $('devs').addEventListener('change', e => { const k = e.target.dataset.o; if (k) opts[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value; });
@@ -152,16 +160,29 @@ async function qrShow() {
   $('qrBtn').disabled = true; const r = await hub.data('phQrStart'); $('qrBtn').disabled = false;
   if (!r || r.error) return say('qrmsg', (r && r.error) || 'Could not make the code', true);
   $('qrimg').src = r.qr; $('qrbox').hidden = false; $('qrStop').hidden = false; $('qrBtn').textContent = 'New QR code';
-  say('qrmsg', 'Waiting for the phone to scan the code…');
-  clearInterval(qrTm); qrTm = setInterval(qrPoll, 1800);
+  say('qrmsg', 'Waiting for the phone to scan the code…'); qrPolls = 0; $('qrhelp').hidden = true;
+  clearInterval(qrTm); qrTm = setInterval(qrPoll, 1200);
 }
-function qrEnd() { clearInterval(qrTm); $('qrbox').hidden = true; $('qrStop').hidden = true; $('qrBtn').textContent = 'Show QR code'; }
+function qrEnd() { clearInterval(qrTm); qrPolls = 0; $('qrbox').hidden = true; $('qrStop').hidden = true; $('qrBtn').textContent = 'Show QR code'; }
 async function qrStop() { qrEnd(); await hub.data('phQrStop'); say('qrmsg', ''); }
 async function qrPoll() {
   const s = await hub.data('phQrPoll'), W = { waiting: 'Waiting for the phone to scan the code…', pairing: 'Pairing…', connecting: 'Paired. Connecting…' };
   if (s.state === 'done') { qrEnd(); say('qrmsg', 'Connected! Your phone is listed above.', false, true); tick(); }
   else if (s.state === 'error') { qrEnd(); say('qrmsg', s.msg || 'Something went wrong', true); }
-  else if (W[s.state]) say('qrmsg', W[s.state]);
+  else if (W[s.state]) {
+    say('qrmsg', W[s.state] + (s.state === 'waiting' ? ` (the computer can see ${s.seen || 0} phone${s.seen === 1 ? '' : 's'} on the network)` : ''));
+    if (s.state === 'waiting' && ++qrPolls >= 6 && !s.seen) $('qrhelp').hidden = false; // ~10 s and still nothing heard
+  }
+}
+async function fwAllow() {
+  $('fwBtn').disabled = true; $('fwmsg').className = 'dim'; $('fwmsg').textContent = 'Windows will ask for permission: press Yes…';
+  const r = await hub.data('phFirewall'); $('fwBtn').disabled = false;
+  if (r.error) { $('fwmsg').className = 'err'; $('fwmsg').textContent = r.error; }
+  else { $('fwmsg').className = 'ok'; $('fwmsg').textContent = 'Done. Now press “New QR code” and scan again.'; }
+}
+async function runDiag() {
+  $('diag').textContent = 'Checking…'; const d = await hub.data('phDiag');
+  $('diag').textContent = d.error ? d.error : ['adb: ' + (d.version || '?'), 'mDNS: ' + (d.mdns || '?'), 'Firewall rule for adb: ' + (d.firewall === null ? 'not Windows' : d.firewall ? 'yes' : 'NO'), 'Seen on the network: ' + (d.services.length ? '\n  ' + d.services.join('\n  ') : 'nothing')].join('\n');
 }
 async function poll() {
   const w = $('wifi'); if (!w || !w.open) return;

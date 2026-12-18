@@ -1,7 +1,7 @@
 {
   "name": "quark-browser",
   "productName": "Quark",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
