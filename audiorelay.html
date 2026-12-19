@@ -1,0 +1,71 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="color-scheme" content="dark light"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'"><title>Audio Relay</title><link rel="icon" href="icons/audio.svg">
+<style>
+:root{--bg:#232a3b;--card:#2a3246;--line:#3a4358;--txt:#e8ebf2;--dim:#9aa3b8;--hov:#323b52;--acc:#2dd4bf}
+@media (prefers-color-scheme:light){:root{--bg:#f5f7fb;--card:#ffffff;--line:#d5dbe7;--txt:#1d2330;--dim:#5d6678;--hov:#dfe5f0;--acc:#0d9488}}
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+body{background:var(--bg);color:var(--txt);font:14px "Segoe UI",system-ui,sans-serif;overflow:auto}
+#app{max-width:900px;margin:0 auto;padding:28px 24px 48px}
+h1{font-size:26px;margin-bottom:4px}.sub{color:var(--dim);margin-bottom:20px;line-height:1.6}h2{font-size:15px;margin-bottom:10px}
+button{font:inherit;color:var(--txt);background:var(--hov);border:0;border-radius:18px;padding:8px 16px;cursor:pointer;white-space:nowrap}
+button:hover{filter:brightness(1.15)}button:disabled{opacity:.5}.go{background:var(--acc);color:#06201c;font-weight:600}
+.card{background:var(--card);border-radius:16px;padding:16px 18px;margin-bottom:14px}
+.dim,small{color:var(--dim);font-size:12px}.err{color:#f87171}.ok{color:var(--acc);font-weight:600}
+.top{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start}#qr{width:200px;height:200px;border-radius:12px;background:#fff;flex:none}
+.link{background:var(--hov);border-radius:10px;padding:8px 12px;font-family:Consolas,monospace;font-size:13px;overflow-wrap:anywhere;margin:8px 0}
+.row{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}.row:first-of-type{border-top:0}
+.nm{flex:1;min-width:0;overflow-wrap:anywhere}.nm small{display:block;margin-top:2px}
+.badge{border-radius:12px;padding:3px 10px;font-size:12px;font-weight:600;background:var(--hov)}.badge.on{background:var(--acc);color:#06201c}.badge.warn{background:#f59e0b;color:#2a1a00}
+.meter{height:12px;border-radius:6px;background:var(--hov);overflow:hidden;margin:10px 0 4px}.meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,#22d3ee,#8b5cf6,#f472b6);transition:width .15s}
+select{background:var(--hov);color:var(--txt);border:0;border-radius:10px;padding:6px 10px;font:inherit}
+label.ck{display:flex;gap:8px;align-items:center;margin-top:12px;color:var(--dim);font-size:13px;cursor:pointer}
+</style></head>
+<body><div id="app">
+<h1>Audio Relay</h1>
+<p class="sub">Hear this computer’s sound on a phone on the same Wi-Fi. Nothing to install on the phone: it just scans a code.</p>
+<div id="off" class="card" hidden>
+  <p class="dim" style="line-height:1.7;margin-bottom:14px">Press Start, scan the QR code with the phone’s camera, then tap <b>Start listening</b> on the phone. Whatever plays on this computer (videos, music, games) is sent to the phone. Quark only listens to the computer’s sound while a phone is listening, and stops when you press Stop or close Quark.</p>
+  <button class="go" id="start">Start Audio Relay</button> <small id="startmsg"></small>
+</div>
+<div id="on" hidden>
+  <div class="card"><div class="top">
+    <img id="qr" alt="QR code">
+    <div style="flex:1;min-width:260px">
+      <h2>Scan this with the phone’s camera</h2>
+      <div class="link" id="link"></div><div class="dim" id="addrs" style="margin:6px 0"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button id="copy">Copy link</button><button id="stop">Stop Audio Relay</button></div>
+      <label class="ck"><input type="checkbox" id="ask"> Ask me before a new phone can listen</label>
+      <label class="ck"><input type="checkbox" id="mute"> Silence this computer while a phone is listening (Windows)</label>
+      <p class="dim" style="margin-top:10px;line-height:1.6">Phone and computer must be on the same Wi-Fi. If Windows asks about the firewall, allow Quark on <b>private</b> networks. Use this only on a network you trust.</p>
+    </div></div></div>
+  <div class="card"><h2>Sound</h2><div id="cap"></div><div class="meter"><i id="lv"></i></div><small id="capnote"></small></div>
+  <div class="card" id="devbox" hidden><h2>Phones</h2><div id="devs"></div></div>
+</div></div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const setH = (el, h) => { if (el._h !== h) { el.innerHTML = h; el._h = h; } };
+let S = null;
+function draw(s) {
+  S = s; $('off').hidden = s.running; $('on').hidden = !s.running; if (!s.running) return;
+  if ($('qr').dataset.u !== s.url) { $('qr').src = s.qr; $('qr').dataset.u = s.url; }
+  $('link').textContent = s.url; $('ask').checked = !!s.ask; $('mute').checked = !!s.mute;
+  setH($('addrs'), s.addrs.length > 1 ? 'Network: <select id="addrSel">' + s.addrs.map((a, i) => `<option value="${i}" ${i === s.addrIdx ? 'selected' : ''}>${esc(a.ip)} (${esc(a.name)})</option>`).join('') + '</select> <span class="dim">pick the Wi-Fi one if the code does not work</span>' : '');
+  $('devbox').hidden = !s.clients.length;
+  setH($('devs'), s.clients.map(c => `<div class="row"><div class="nm">${esc(c.name)}<small>${esc(c.ip)}${c.listening ? ' · listening now' : ''}</small></div>
+    <span class="badge ${c.state === 'allowed' ? 'on' : c.state === 'pending' ? 'warn' : ''}">${c.state === 'allowed' ? 'Connected' : c.state === 'pending' ? 'Wants to listen' : 'Blocked'}</span>
+    ${c.state === 'pending' ? `<button class="go" data-a="allow" data-c="${c.id}">Allow</button><button data-a="block" data-c="${c.id}">Block</button>` : c.state === 'allowed' ? `<button data-a="block" data-c="${c.id}">Disconnect</button>` : `<button data-a="allow" data-c="${c.id}">Allow</button>`}</div>`).join(''));
+  const msg = s.capErr ? `<span class="err">${esc(s.capErr)}</span>` : s.capState === 'on' ? `<span class="ok">Sending this computer’s sound to ${s.listeners} phone${s.listeners === 1 ? '' : 's'}</span>` : s.capState === 'starting' ? 'Starting…' : 'Waiting for a phone to start listening';
+  setH($('cap'), msg); $('lv').style.width = (s.capState === 'on' ? Math.min(100, s.level * 260) : 0) + '%';
+  $('capnote').textContent = s.capState === 'on' && s.level < 0.002 ? 'No sound is playing on the computer right now (or Windows is not giving it to Quark).' : '';
+}
+$('start').onclick = async () => { $('start').disabled = true; $('startmsg').textContent = ''; const r = await hub.data('arStart'); $('start').disabled = false; if (r && r.error) { $('startmsg').className = 'err'; $('startmsg').textContent = r.error; } else if (r) draw(r); };
+$('stop').onclick = async () => draw(await hub.data('arStop'));
+$('copy').onclick = () => navigator.clipboard.writeText(S.url).then(() => { $('copy').textContent = 'Copied'; setTimeout(() => $('copy').textContent = 'Copy link', 1500); });
+$('ask').onchange = async e => draw(await hub.data('arAsk', e.target.checked));
+$('mute').onchange = async e => draw(await hub.data('arMute', e.target.checked));
+document.addEventListener('change', async e => { if (e.target.id === 'addrSel') draw(await hub.data('arAddr', +e.target.value)); });
+document.addEventListener('click', async e => { const b = e.target.closest('[data-a]'); if (b) draw(await hub.data('arAllow', { id: b.dataset.c, ok: b.dataset.a === 'allow' })); });
+hub.onMsg(m => { if (m.type === 'ar') draw(m.state); });
+hub.data('arState').then(draw);
+</script></body></html>

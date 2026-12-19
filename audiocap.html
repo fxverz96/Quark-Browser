@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; worker-src blob:; connect-src 'self'; object-src 'none'; base-uri 'none'"><title>Audio capture</title></head>
+<body>
+<script>
+// Hidden page: catches the computer's sound and hands it to Quark as small blocks of 16-bit stereo (20 ms each).
+const code = `class P extends AudioWorkletProcessor {
+  constructor() { super(); this.n = 0; this.buf = new Int16Array(960 * 2); this.sum = 0; }
+  process(inputs) {
+    const inp = inputs[0] || [], L = inp[0], R = inp[1] || inp[0];
+    for (let i = 0; i < 128; i++) {
+      const a = Math.max(-1, Math.min(1, L ? L[i] : 0)), b = Math.max(-1, Math.min(1, R ? R[i] : 0));
+      this.buf[this.n * 2] = a < 0 ? a * 32768 : a * 32767; this.buf[this.n * 2 + 1] = b < 0 ? b * 32768 : b * 32767;
+      this.sum += a * a + b * b; this.n++;
+      if (this.n === 960) { const out = this.buf.slice(0); this.port.postMessage({ pcm: out.buffer, rms: Math.sqrt(this.sum / 1920) }, [out.buffer]); this.n = 0; this.sum = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor('pcm', P);`;
+let ctx = null, stream = null, node = null, tm = 0, peak = 0;
+async function stopCapture() {
+  clearInterval(tm); tm = 0;
+  try { node && (node.port.onmessage = null); } catch {}
+  try { stream && stream.getTracks().forEach(t => t.stop()); } catch {}
+  try { ctx && await ctx.close(); } catch {}
+  ctx = stream = node = null; peak = 0; return true;
+}
+async function startCapture(o) {
+  try {
+    await stopCapture();
+    ctx = new AudioContext({ sampleRate: o.rate, latencyHint: 'interactive' });
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+    node = new AudioWorkletNode(ctx, 'pcm', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' });
+    let src;
+    if (o.test) { const osc = ctx.createOscillator(); osc.frequency.value = 440; const g = ctx.createGain(); g.gain.value = 0.3; osc.connect(g); osc.start(); src = g; } // tests only
+    else {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      stream.getVideoTracks().forEach(t => { t.stop(); stream.removeTrack(t); });   // only the sound is wanted
+      if (!stream.getAudioTracks().length) throw new Error('no audio track');
+      stream.getAudioTracks()[0].onended = () => hub.cmd('arEnded');
+      src = ctx.createMediaStreamSource(stream);
+    }
+    src.connect(node); const quiet = ctx.createGain(); quiet.gain.value = 0; node.connect(quiet); quiet.connect(ctx.destination); // keeps the worklet running, plays nothing here
+    node.port.onmessage = e => { if (e.data.rms > peak) peak = e.data.rms; hub.cmd('arChunk', e.data.pcm); };
+    tm = setInterval(() => { hub.cmd('arLevel', peak); peak = 0; }, 200);
+    return { ok: true };
+  } catch (err) { await stopCapture(); return { error: String((err && err.message) || err) }; }
+}
+</script></body></html>

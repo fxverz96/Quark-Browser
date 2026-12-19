@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow, net: eNet } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow, desktopCapturer, net: eNet } = require('electron');
 const path = require('path'), fs = require('fs');
 const { pathToFileURL } = require('url');
 const { ElectronBlocker } = require('@ghostery/adblocker-electron');
@@ -73,6 +73,7 @@ const side = () => settings.get().sidebar;
 if (!settings.get().liveAdded) { const sb = settings.get().sidebar; sb.splice(Math.min(2, sb.length), 0, { id: 'livetv', name: 'Live TV', url: 'quark://livetv', color: '#8b5cf6' }); settings.get().liveAdded = 1; settings.save(); }
 if (!settings.get().phoneAdded) { const sb = settings.get().sidebar; sb.splice(Math.min(3, sb.length), 0, { id: 'phone', name: 'Phone Mirror', url: 'quark://phone', color: '#10b981' }); settings.get().phoneAdded = 1; settings.save(); }
 if (!settings.get().shareAdded) { const sb = settings.get().sidebar, i = sb.findIndex(x => x.id === 'phone'); sb.splice(i >= 0 ? i + 1 : sb.length, 0, { id: 'share', name: 'File Share', url: 'quark://share', color: '#8b5cf6' }); settings.get().shareAdded = 1; settings.save(); }
+if (!settings.get().audioAdded) { const sb = settings.get().sidebar, i = sb.findIndex(x => x.id === 'share'); sb.splice(i >= 0 ? i + 1 : sb.length, 0, { id: 'audio', name: 'Audio Relay', url: 'quark://audio', color: '#f59e0b' }); settings.get().audioAdded = 1; settings.save(); }
 const scDefaults = [
   { name: 'YouTube', url: 'https://www.youtube.com', icon: 'youtube.svg' },
   { name: 'Facebook', url: 'https://www.facebook.com', icon: 'facebook.svg' },
@@ -1247,7 +1248,7 @@ function liveStop(kill) {
   if (kill) push();
 }
 app.on('before-quit', () => {
-  saveSessionNow(); liveStop(true); if (typeof shStop === 'function') shStop();
+  saveSessionNow(); liveStop(true); if (typeof shStop === 'function') shStop(); if (typeof arStop === 'function') arStop();
   if (typeof phStopAll === 'function') { phStopAll(); if (adbUsed) { try { require('child_process').execFileSync(toolPath('adb'), ['kill-server'], { env: adbEnv(), timeout: 3000, windowsHide: true }); } catch {} } }
 });
 
@@ -1717,6 +1718,146 @@ function openShare() {
   if (t) switchTab(t.id); else newTab(SHARE_URL, { profile: 'default' });
 }
 
+/* ---------- Audio Relay: play this computer's sound on a phone (same Wi-Fi) ---------- */
+const AR_URL = page('audiorelay.html'), CAP_URL = page('audiocap.html'), AR_RATE = 48000;
+const arCfg = () => (settings.get().audio ||= { ask: true, mute: false });
+const ar = { srv: null, port: 0, token: '', addrIdx: 0, url: '', qr: '', last: 0, idle: 0, stopTm: 0, clients: new Map(), cap: null, capState: 'off', capErr: '', level: 0 };
+const arListeners = () => { let n = 0; for (const c of ar.clients.values()) n += c.streams.size; return n; };
+function arState() {
+  return { running: !!ar.srv, url: ar.url, qr: ar.qr, addrs: lanAddrs(), addrIdx: ar.addrIdx, ask: arCfg().ask !== false, mute: !!arCfg().mute,
+    capState: ar.capState, capErr: ar.capErr, level: ar.level, listeners: arListeners(),
+    clients: [...ar.clients.values()].map(c => ({ id: c.id, name: c.name, ip: c.ip, state: c.state, listening: c.streams.size > 0 })) };
+}
+const arPush = () => { const t = tabs.find(x => !x.view.webContents.isDestroyed() && x.view.webContents.getURL().startsWith(AR_URL)); if (t) t.view.webContents.send('msg', { type: 'ar', state: arState() }); };
+let arTm = 0; const arPushSoon = () => { if (!arTm) arTm = setTimeout(() => { arTm = 0; arPush(); }, 250); };
+async function arMakeUrl() {
+  const a = lanAddrs()[ar.addrIdx];
+  ar.url = a ? `http://${a.ip}:${ar.port}/${ar.token}/` : '';
+  ar.qr = ar.url ? await require('qrcode').toDataURL(ar.url, { margin: 1, width: 400, errorCorrectionLevel: 'M' }) : '';
+}
+function arSession() { // the hidden capture window has its own session, so websites in tabs are never affected
+  const ses = session.fromPartition('audiocap'); if (ses._arSet) return; ses._arSet = true;
+  ses.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      if (!request.frame || !String(request.frame.url).startsWith(CAP_URL)) return callback({});
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } });
+      if (!sources[0]) return callback({});
+      callback({ video: sources[0], audio: arCfg().mute ? 'loopbackWithMute' : 'loopback' }); // the picture is dropped at once; only the sound is used
+    } catch { callback({}); }
+  });
+  ses.setPermissionRequestHandler((wc, perm, cb) => cb(['media', 'display-capture'].includes(perm) && wc.getURL().startsWith(CAP_URL)));
+  ses.setPermissionCheckHandler((wc, perm) => ['media', 'display-capture'].includes(perm));
+}
+const arFriendly = m => /Permission|NotAllowed/i.test(m) ? 'Windows did not allow Quark to capture sound.' : /no audio|NotFound|NotSupported/i.test(m) ? 'Quark could not capture this computer’s sound. This works on Windows 10 and 11.' : 'Could not capture the sound: ' + m.slice(0, 120);
+async function arCapStart() {
+  if (ar.capState !== 'off') return;
+  ar.capState = 'starting'; ar.capErr = ''; arPush();
+  try {
+    if (!ar.cap || ar.cap.isDestroyed()) {
+      arSession();
+      ar.cap = new BrowserWindow({ show: false, width: 320, height: 200, webPreferences: { preload: PRELOAD, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, partition: 'audiocap' } });
+      ar.cap.webContents.setAudioMuted(false);
+      await ar.cap.loadURL(CAP_URL);
+    }
+    const r = await ar.cap.webContents.executeJavaScript(`startCapture(${JSON.stringify({ rate: AR_RATE, test: testMode() && !!process.env.SH_AR_TEST })})`, true);
+    if (r && r.error) throw new Error(r.error);
+    ar.capState = 'on';
+    if (!arListeners()) arSync();
+  } catch (err) { ar.capState = 'off'; ar.capErr = arFriendly(String(err.message || err)); }
+  arPush();
+}
+async function arCapStop() {
+  clearTimeout(ar.stopTm);
+  if (ar.cap && !ar.cap.isDestroyed()) { try { await ar.cap.webContents.executeJavaScript('stopCapture()'); } catch {} try { ar.cap.destroy(); } catch {} }
+  ar.cap = null; ar.capState = 'off'; ar.level = 0; arPush();
+}
+function arSync() { // sound is captured only while at least one phone is listening
+  clearTimeout(ar.stopTm);
+  if (!ar.srv) return;
+  if (arListeners() > 0) { if (ar.capState === 'off') arCapStart(); }
+  else if (ar.capState === 'on') ar.stopTm = setTimeout(() => { if (!arListeners()) arCapStop(); }, 4000);
+}
+function arChunk(buf) {
+  for (const c of ar.clients.values()) for (const res of c.streams) { if (res.writableLength > 262144) continue; res.write(buf); } // a phone that falls ~1.4 s behind just skips ahead
+}
+async function arStart() {
+  if (ar.srv) return;
+  if (!lanAddrs().length) throw new Error('No Wi-Fi or network connection found. Connect this computer to the same Wi-Fi as the phone, then try again.');
+  const srv = shHttp.createServer(arServe);
+  srv.requestTimeout = 0; srv.headersTimeout = 60000; srv.keepAliveTimeout = 5000;
+  const tryListen = port => new Promise(res => { const bad = () => res(false); srv.once('error', bad); srv.listen(port, '0.0.0.0', () => { srv.removeListener('error', bad); res(true); }); });
+  let ok = false; for (let p = 8790; p < 8810 && !ok; p++) ok = await tryListen(p);
+  if (!ok && !(await tryListen(0))) throw new Error('Could not open a network port.');
+  srv.on('error', () => {});
+  ar.srv = srv; ar.port = srv.address().port; ar.token = crypto.randomBytes(12).toString('base64url'); ar.addrIdx = 0; ar.last = Date.now(); ar.clients.clear(); ar.capErr = '';
+  await arMakeUrl();
+  ar.idle = setInterval(() => { if (!arListeners() && Date.now() - ar.last > 30 * 60 * 1000) { arStop(); shNotify('Audio Relay stopped', 'Nobody listened for 30 minutes, so it was switched off.'); } }, 60000);
+}
+async function arStop() {
+  clearInterval(ar.idle);
+  for (const c of ar.clients.values()) for (const res of c.streams) { try { res.end(); } catch {} }
+  if (ar.srv) { try { ar.srv.close(); ar.srv.closeAllConnections && ar.srv.closeAllConnections(); } catch {} }
+  ar.srv = null; ar.url = ''; ar.qr = ''; ar.clients.clear();
+  await arCapStop();
+}
+let arPage = null;
+function arServe(req, res) {
+  const ip = String(req.socket.remoteAddress || '');
+  const plain = (code, msg) => { if (!res.headersSent) res.writeHead(code, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end(msg || ''); };
+  if (!privIp(ip)) return plain(403);
+  let u; try { u = new URL(req.url, 'http://x'); } catch { return plain(400); }
+  const parts = u.pathname.split('/').filter(Boolean).map(x => { try { return decodeURIComponent(x); } catch { return x; } });
+  const A = Buffer.from(parts[0] || ''), B = Buffer.from(ar.token);
+  if (A.length !== B.length || !crypto.timingSafeEqual(A, B)) return plain(404, 'Not found');
+  if (parts.length === 1 && !u.pathname.endsWith('/')) { res.writeHead(302, { Location: '/' + ar.token + '/' }); return res.end(); }
+  ar.last = Date.now();
+  const hdr = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
+  const ck = /(?:^|;\s*)qsid=([a-f0-9]{32})/.exec(req.headers.cookie || ''); let c = ck && ar.clients.get(ck[1]);
+  if (!c) {
+    if (ar.clients.size >= 20) return plain(429, 'Too many devices');
+    c = { id: crypto.randomBytes(16).toString('hex'), ip: ip.replace(/^::ffff:/, ''), name: devName(String(req.headers['user-agent'] || '').slice(0, 300)), state: arCfg().ask === false ? 'allowed' : 'pending', streams: new Set() };
+    ar.clients.set(c.id, c);
+    hdr['Set-Cookie'] = `qsid=${c.id}; Path=/${ar.token}/; HttpOnly; SameSite=Strict; Max-Age=86400`;
+    arPush(); if (c.state === 'pending') shNotify('A phone wants to listen', `${c.name} (${c.ip}) – open Quark > Audio Relay to allow it`);
+  }
+  const json = (code, o) => { res.writeHead(code, { ...hdr, 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+  const seg = parts[1] || '';
+  if (!seg && req.method === 'GET') {
+    try { arPage = arPage || fs.readFileSync(path.join(__dirname, 'arpage.html')); } catch { return plain(500); }
+    res.writeHead(200, { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'" });
+    return res.end(arPage);
+  }
+  if (seg === 'api' && parts[2] === 'status') return json(200, { state: c.state === 'blocked' ? 'denied' : c.state });
+  if (c.state !== 'allowed') return json(403, { error: 'not allowed' });
+  if (seg === 'stream' && req.method === 'GET') {
+    res.writeHead(200, { ...hdr, 'Content-Type': 'application/octet-stream', 'X-Rate': String(AR_RATE), 'X-Channels': '2', 'Access-Control-Expose-Headers': 'X-Rate, X-Channels' });
+    try { req.socket.setNoDelay(true); } catch {}
+    c.streams.add(res); arSync(); arPush();
+    res.on('close', () => { c.streams.delete(res); arSync(); arPush(); });
+    return;
+  }
+  plain(404);
+}
+async function arIpc(what, a, e) {
+  if (!e.sender.getURL().startsWith(AR_URL)) return {};
+  try {
+    switch (what) {
+      case 'arState': return arState();
+      case 'arStart': await arStart(); arPush(); return arState();
+      case 'arStop': await arStop(); return arState();
+      case 'arAddr': { if (ar.srv && Number.isInteger(a) && a >= 0 && a < lanAddrs().length) { ar.addrIdx = a; await arMakeUrl(); } return arState(); }
+      case 'arAsk': arCfg().ask = !!a; settings.save(); return arState();
+      case 'arMute': { arCfg().mute = !!a; settings.save(); if (ar.capState === 'on') { await arCapStop(); arSync(); } return arState(); }
+      case 'arAllow': { const c = ar.clients.get(String(a && a.id)); if (c) { c.state = a.ok ? 'allowed' : 'blocked'; if (!a.ok) { for (const r of c.streams) { try { r.end(); } catch {} } } } arPush(); return arState(); }
+    }
+  } catch (err) { return { error: String(err.message || err) }; }
+}
+function openAudioRelay() {
+  const t = tabs.find(x => x.view.webContents.getURL().startsWith(AR_URL));
+  if (openPanel) showPanel(null);
+  if (t) switchTab(t.id); else newTab(AR_URL, { profile: 'default' });
+}
+
 /* ---------- Session restore: reopen the tabs that were open last time ---------- */
 let sessionReady = false, sesTimer = null;
 const sessionFile = () => path.join(app.getPath('userData'), 'session.json');
@@ -1844,6 +1985,7 @@ function togglePanel(id) {
   if (id === 'livetv') { openLiveTv(); return; }
   if (id === 'phone') { openPhone(); return; }
   if (id === 'share') { openShare(); return; }
+  if (id === 'audio') { openAudioRelay(); return; }
   if (openPanel === id) return showPanel(null);
   const it = side().find(s => s.id === id); if (!it) return;
   if (!panels[id]) {
@@ -1885,7 +2027,7 @@ function removeSide(id) {
 function sideMenu(id) {
   const it = side().find(s => s.id === id); if (!it) return;
   Menu.buildFromTemplate([
-    { label: 'Open in new tab', click: () => (id === 'livetv' ? openLiveTv() : id === 'phone' ? openPhone() : id === 'share' ? openShare() : newTab(it.url)) },
+    { label: 'Open in new tab', click: () => (id === 'livetv' ? openLiveTv() : id === 'phone' ? openPhone() : id === 'share' ? openShare() : id === 'audio' ? openAudioRelay() : newTab(it.url)) },
     { label: 'Remove from sidebar', click: () => removeSide(id) }
   ]).popup({ window: win });
 }
@@ -2058,6 +2200,9 @@ ipcMain.on('cmd', (e, c, a) => {
     case 'checkUpdates': checkUpdates(true); break;
     case 'ltStage': { const t = tabs.find(x => x.view.webContents.id === e.sender.id); if (t && a && isFinite(a.x + a.y + a.w + a.h)) { live.tabId = t.id; live.rect = +a.w > 2 && +a.h > 2 ? { x: +a.x, y: +a.y, w: +a.w, h: +a.h } : null; placeLive(); } break; }
     case 'ltNext': liveNext(); break;
+    case 'arChunk': if (ar.cap && e.sender === ar.cap.webContents && a) arChunk(Buffer.from(a)); break;
+    case 'arLevel': if (ar.cap && e.sender === ar.cap.webContents) { ar.level = +a || 0; arPushSoon(); } break;
+    case 'arEnded': if (ar.cap && e.sender === ar.cap.webContents) { ar.capErr = 'Windows stopped the sound capture.'; arCapStop(); } break;
     case 'ltCtl': {
       const k = a && a.k;
       if (k === 'pause') mpvSend(['cycle', 'pause']).catch(() => {});
@@ -2127,6 +2272,7 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
     case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': case 'phQrStart': case 'phQrPoll': case 'phQrStop': case 'phDiag': case 'phFirewall': return phHandle(what, a);
     case 'shState': case 'shStart': case 'shStop': case 'shAddr': case 'shAsk': case 'shAdd': case 'shAddPaths': case 'shRemove': case 'shAllow': case 'shOpen': case 'shShow': case 'shFolder': return shIpc(what, a, e);
+    case 'arState': case 'arStart': case 'arStop': case 'arAddr': case 'arAsk': case 'arMute': case 'arAllow': return arIpc(what, a, e);
     case 'suggest': return suggest(a, pf(e));
     case 'suggestMore': { const q = String(a || ''), p = pf(e); return onlineSuggest(q).then(on => (on.length ? mergeSg(suggest(q, p), on, q) : [])); }
     case 'getSuggestNet': return settings.get().suggestNet !== false;

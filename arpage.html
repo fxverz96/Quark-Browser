@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Quark Audio Relay</title>
+<style>
+:root{--bg:#1c2233;--card:#262e44;--line:#37415c;--txt:#eaeef8;--dim:#9aa4bd;--acc:#2dd4bf;--bad:#f87171}
+@media (prefers-color-scheme:light){:root{--bg:#f3f5fa;--card:#fff;--line:#d9dfec;--txt:#1b2232;--dim:#5b647a;--acc:#0d9488;--bad:#dc2626}}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--txt);font:16px system-ui,-apple-system,"Segoe UI",sans-serif;padding:18px 16px 40px;max-width:520px;margin:0 auto}
+h1{font-size:22px}.sub{color:var(--dim);font-size:14px;margin:4px 0 18px}
+.card{background:var(--card);border-radius:16px;padding:18px;margin-bottom:14px;text-align:center}
+.btn{display:block;width:100%;border:0;border-radius:14px;padding:16px;font:inherit;font-weight:700;background:var(--acc);color:#04211d;cursor:pointer;font-size:18px}
+.btn.off{background:transparent;border:1px solid var(--line);color:var(--txt);font-weight:500}
+.dim{color:var(--dim);font-size:14px}.err{color:var(--bad)}.ok{color:var(--acc)}
+.meter{height:10px;border-radius:5px;background:var(--line);overflow:hidden;margin:16px 0 6px}.meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,#22d3ee,#8b5cf6,#f472b6);transition:width .08s}
+input[type=range]{width:100%;margin:14px 0 2px;accent-color:var(--acc)}
+[hidden]{display:none!important}
+</style></head><body>
+<h1>Quark Audio Relay</h1><p class="sub">Hear this computer’s sound on your phone.</p>
+<div id="wait" class="card" hidden><b>Waiting for the computer…</b><p class="dim" style="margin-top:8px">Please press <b>Allow</b> on the computer to let this phone listen.</p></div>
+<div id="denied" class="card" hidden><b class="err">The computer did not allow this phone.</b><p class="dim" style="margin-top:8px">Ask the person at the computer to allow it, then reload this page.</p></div>
+<div id="main" hidden>
+  <div class="card">
+    <button class="btn" id="go">Start listening</button>
+    <div id="live" hidden>
+      <div class="meter"><i id="lv"></i></div>
+      <div id="st" class="dim">Connecting…</div>
+      <input id="vol" type="range" min="0" max="100" value="100" aria-label="Volume">
+      <div class="dim">Volume (the phone’s volume buttons work too)</div>
+    </div>
+  </div>
+  <p class="dim" style="text-align:center;line-height:1.6">Keep this page open and the screen on. Play something on the computer. Earphones on the phone work as usual.</p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let keep = null, ctx, gain, an, nextT = 0, listening = false, ctrl = null, rate = 48000, ch = 2, rest = new Uint8Array(0), got = 0, dropped = 0, state = '', lock = null;
+async function status() {
+  try { const j = await (await fetch('api/status', { cache: 'no-store' })).json();
+    if (j.state !== state) { state = j.state; $('wait').hidden = state !== 'pending'; $('denied').hidden = state !== 'denied'; $('main').hidden = state !== 'allowed'; }
+  } catch {}
+}
+async function wake() { try { if (navigator.wakeLock && listening) lock = await navigator.wakeLock.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); });
+$('go').onclick = async () => {
+  if (listening) { listening = false; try { ctrl && ctrl.abort(); } catch {} try { lock && lock.release(); } catch {} try { ctx && ctx.close(); } catch {} ctx = null; $('go').textContent = 'Start listening'; $('go').className = 'btn'; $('live').hidden = true; return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  ctx = new AC({ latencyHint: 'interactive' }); await ctx.resume();            // started by a tap, so the phone allows sound
+  gain = ctx.createGain(); gain.gain.value = $('vol').value / 100; an = ctx.createAnalyser(); an.fftSize = 2048;
+  gain.connect(an); an.connect(ctx.destination);
+  listening = true; $('go').textContent = 'Stop'; $('go').className = 'btn off'; $('live').hidden = false; wake(); run();
+};
+$('vol').oninput = () => { if (gain) gain.gain.value = $('vol').value / 100; };
+function push(u8) {
+  const fb = ch * 2; let buf = u8;
+  if (rest.length) { buf = new Uint8Array(rest.length + u8.length); buf.set(rest); buf.set(u8, rest.length); }
+  const n = Math.floor(buf.length / fb) * fb; rest = buf.slice(n); if (!n) return;
+  const i16 = new Int16Array(buf.slice(0, n).buffer), frames = n / fb;
+  const now = ctx.currentTime;
+  if (nextT > now + 0.5) { dropped += frames; return; }                         // far behind (Wi-Fi stalled): skip to catch up
+  if (nextT < now + 0.02) nextT = now + 0.15;                                    // ran dry: restart with a small cushion
+  if (keep) for (let i = 0; i < frames && keep.length < 96000; i++) keep.push(i16[i * ch]);   // (only used by tests)
+  const ab = ctx.createBuffer(ch, frames, rate);
+  for (let c = 0; c < ch; c++) { const d = ab.getChannelData(c); for (let i = 0; i < frames; i++) d[i] = i16[i * ch + c] / 32768; }
+  const s = ctx.createBufferSource(); s.buffer = ab; s.connect(gain); s.start(nextT); nextT += ab.duration; got += n;
+}
+async function run() {
+  while (listening) {
+    try {
+      ctrl = new AbortController(); $('st').textContent = 'Connecting…';
+      const r = await fetch('stream', { signal: ctrl.signal, cache: 'no-store' });
+      if (r.status === 403) { $('st').textContent = 'Not allowed yet…'; await sleep(2000); continue; }
+      rate = +r.headers.get('X-Rate') || 48000; ch = +r.headers.get('X-Channels') || 2; nextT = 0; rest = new Uint8Array(0);
+      const rd = r.body.getReader();
+      for (;;) { const { value, done } = await rd.read(); if (done) break; if (value && ctx) push(value); }
+    } catch (e) { if (!listening) return; }
+    if (listening) { $('st').textContent = 'Reconnecting…'; await sleep(1500); }
+  }
+}
+const wave = new Float32Array(2048);
+setInterval(() => {
+  if (!listening || !an) return;
+  an.getFloatTimeDomainData(wave); let s = 0; for (const x of wave) s += x * x; const rms = Math.sqrt(s / wave.length);
+  $('lv').style.width = Math.min(100, rms * 260) + '%';
+  const lead = Math.max(0, nextT - ctx.currentTime);
+  if (got) $('st').innerHTML = '<span class="ok">Listening</span> · buffer ' + Math.round(lead * 1000) + ' ms';
+}, 120);
+window.__ar = { record: () => { keep = []; }, recorded: () => keep, stats: () => ({ got, dropped, listening, rate, ch, lead: nextT - (ctx ? ctx.currentTime : 0), ctxState: ctx && ctx.state }), wave: () => { an.getFloatTimeDomainData(wave); return Array.from(wave); } };
+status(); setInterval(status, 2500);
+</script></body></html>
