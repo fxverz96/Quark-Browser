@@ -93,6 +93,9 @@ function main() {
     <ol><li>You can only <b>watch</b> the iPhone screen on this computer. You cannot control it with the mouse.</li><li>The <b>sound plays on the computer</b>, not on the phone.</li><li>This computer needs an <b>AirPlay receiver</b> program (Windows has none built in). UxPlay is free and open source but needs a technical setup; there are also paid receiver programs. Quark does not include one yet.</li></ol>
     <small>To send files to or from an iPhone, use <b>File Share</b> in the sidebar. It works in the iPhone’s browser, with nothing to install.</small></details>
   <div id="savedBox"></div>
+  <details class="card"><summary>Why does Wireless debugging switch itself off?</summary>
+    <p class="dim" style="line-height:1.7">Android turns Wireless debugging off whenever the phone leaves the Wi-Fi network it was switched on in. A short Wi-Fi drop, or moving from one router or Wi-Fi extender to another, is enough. Quark therefore moves the phone to a different mode (<b>Keep connected</b>) that has no such switch. It does this by itself after a QR or pairing connection. It lasts until the phone restarts; after a restart, connect once again (QR or USB).</p>
+    <ol><li>On the phone, in <b>Developer options</b>, turn on <b>Disable adb authorization timeout</b> if you have it.</li><li>Keep Wi-Fi on while the screen is off, and exclude Wi-Fi/battery saving for it.</li><li>If the phone’s address changes (different IP), give the phone a fixed address in the router.</li></ol></details>
   <p class="dim" style="margin-top:14px;line-height:1.6">If the mirror window closes because the connection dropped, Quark reconnects and reopens it by itself.</p>`;
   $('pairBtn').onclick = pair; $('connBtn').onclick = connect; $('qrBtn').onclick = qrShow; $('qrStop').onclick = qrStop; $('fwBtn').onclick = fwAllow; $('diagBtn').onclick = runDiag;
   $('wifi').addEventListener('toggle', poll);
@@ -112,7 +115,8 @@ function drawDevs() {
     const m = mir[d.serial], [t, c] = badge(d), busy = m && (m.state === 'running' || m.state === 'reconnecting' || m.state === 'starting');
     return `<div class="card"><div class="dev"><div class="ic">📱</div><div class="info"><b>${esc(d.model || 'Android phone')}</b><small>${d.wifi ? 'Wi-Fi' : 'USB'} · ${esc(d.serial)}</small></div><span class="badge ${c}">${esc(t)}</span>
       ${busy ? `<button data-a="stop" data-s="${esc(d.serial)}">Stop</button>` : `<button class="go" data-a="start" data-s="${esc(d.serial)}" ${d.state === 'device' ? '' : 'disabled'}>Mirror</button>`}
-      ${!d.wifi && d.state === 'device' ? `<button data-a="wifi" data-s="${esc(d.serial)}">Switch to Wi-Fi</button>` : ''}</div>
+      ${!d.wifi && d.state === 'device' ? `<button data-a="wifi" data-s="${esc(d.serial)}">Switch to Wi-Fi</button>` : ''}
+      ${d.wifi && d.state === 'device' && !/:5555$/.test(d.serial) ? `<button data-a="wifi" data-s="${esc(d.serial)}" title="Android switches Wireless debugging off by itself. This changes the phone to a mode that stays on.">Keep connected</button>` : ''}</div>
       ${d.state === 'unauthorized' ? '<p class="dim" style="margin-top:8px">Look at the phone and tap <b>Allow</b> on the “Allow USB debugging?” message.</p>' : ''}
       ${m && m.state === 'reconnecting' && m.reason ? `<p class="dim" style="margin-top:8px">It dropped because ${esc(m.reason)}. Reconnecting by itself…</p>` : ''}
       ${m && m.error ? `<p class="err" style="margin-top:8px">${esc(m.error)}</p>` : ''}
@@ -127,13 +131,21 @@ async function devClick(e) {
   if (a === 'start') { await hub.data('phStart', { serial: s, ...opts }); tick(); }
   else if (a === 'stop') { await hub.data('phStop', s); tick(); }
   else if (a === 'wifi') {
-    b.disabled = true; b.textContent = 'Working…';
+    const label = b.textContent; b.disabled = true; b.textContent = 'Working…';
     const r = await hub.data('phUsbWifi', s);
-    b.disabled = false; b.textContent = 'Switch to Wi-Fi';
+    b.disabled = false; b.textContent = label;
     const el = $(sid(s));
-    if (el) { if (r.error) { el.className = 'err'; el.textContent = r.error; } else { el.className = 'ok'; el.textContent = 'Now on Wi-Fi (' + r.hp + '). You can unplug the cable.'; } }
+    if (el) { if (r.error) { el.className = 'err'; el.textContent = r.error; } else { el.className = 'ok'; el.textContent = 'Done: now at ' + r.hp + '. This connection stays on until the phone restarts (you can unplug the cable).'; } }
     tick();
   }
+}
+async function keepAlive(serial, id) { // Android turns Wireless debugging off by itself; the classic mode does not have that switch
+  if (!serial || /:5555$/.test(serial)) return;
+  say(id, 'Connected. Making the connection last (Android would switch Wireless debugging off by itself)…');
+  const r = await hub.data('phUsbWifi', serial);
+  if (r.error) say(id, 'Connected for now, but Android may switch it off by itself. Use “Keep connected” on the phone’s card to try again. (' + r.error + ')');
+  else say(id, 'Connected, and set to stay on until the phone restarts. It no longer depends on Wireless debugging.', false, true);
+  tick();
 }
 async function tick() {
   const r = await hub.data('phDevices');
@@ -147,14 +159,14 @@ async function pair() {
   say('wmsg', 'Paired! Connecting…');
   const f = await hub.data('phDiscover'), host = $('phost').value.trim().split(':')[0];
   const c = (f.connect || []).find(x => x.startsWith(host + ':')) || (f.connect || [])[0];
-  if (c) { const k = await hub.data('phConnect', c); if (k.ok) { say('wmsg', 'Connected! Your phone is listed above.', false, true); return tick(); } }
+  if (c) { const k = await hub.data('phConnect', c); if (k.ok) { say('wmsg', 'Connected! Your phone is listed above.', false, true); tick(); return keepAlive(c, 'wmsg'); } }
   say('wmsg', 'Paired. Now type the address from the main Wireless debugging screen into the second box and press Connect.');
 }
 async function connect() {
   say('wmsg', 'Connecting…'); $('connBtn').disabled = true;
   const r = await hub.data('phConnect', $('chost').value); $('connBtn').disabled = false;
   if (r.error) return say('wmsg', r.error, true);
-  say('wmsg', 'Connected! Your phone is listed above.', false, true); tick();
+  say('wmsg', 'Connected! Your phone is listed above.', false, true); tick(); keepAlive($('chost').value.trim(), 'wmsg');
 }
 async function qrShow() {
   $('qrBtn').disabled = true; const r = await hub.data('phQrStart'); $('qrBtn').disabled = false;
@@ -167,7 +179,7 @@ function qrEnd() { clearInterval(qrTm); qrPolls = 0; $('qrbox').hidden = true; $
 async function qrStop() { qrEnd(); await hub.data('phQrStop'); say('qrmsg', ''); }
 async function qrPoll() {
   const s = await hub.data('phQrPoll'), W = { waiting: 'Waiting for the phone to scan the code…', pairing: 'Pairing…', connecting: 'Paired. Connecting…' };
-  if (s.state === 'done') { qrEnd(); say('qrmsg', 'Connected! Your phone is listed above.', false, true); tick(); }
+  if (s.state === 'done') { qrEnd(); say('qrmsg', 'Connected! Your phone is listed above.', false, true); tick(); keepAlive(s.serial, 'qrmsg'); }
   else if (s.state === 'error') { qrEnd(); say('qrmsg', s.msg || 'Something went wrong', true); }
   else if (W[s.state]) {
     say('qrmsg', W[s.state] + (s.state === 'waiting' ? ` (the computer can see ${s.seen || 0} phone${s.seen === 1 ? '' : 's'} on the network)` : ''));

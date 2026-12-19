@@ -1451,7 +1451,7 @@ async function phQrStart() {
 }
 async function phQrPoll() {
   const q = phQr; if (!q) return { state: 'none' };
-  if (q.state === 'done' || q.state === 'error') return { state: q.state, msg: q.msg };
+  if (q.state === 'done' || q.state === 'error') return { state: q.state, msg: q.msg, serial: q.state === 'done' ? q.msg : '' };
   if (Date.now() - q.t0 > 180000) { q.state = 'error'; q.msg = 'The QR code expired. Press “Show QR code” to make a new one.'; return { state: q.state, msg: q.msg }; }
   if (q.busy) return { state: q.state };
   q.busy = true;
@@ -1477,20 +1477,29 @@ async function phQrPoll() {
       }
     }
   } finally { q.busy = false; }
-  return { state: q.state, msg: q.msg, seen: q.seen || 0 };
+  return { state: q.state, msg: q.msg, seen: q.seen || 0, serial: q.state === 'done' ? q.msg : '' };
 }
-async function phUsbWifi(serial) {
-  if (!/^[\w.-]+$/.test(serial)) throw new Error('Bad device');
-  let r = await adb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'], 10000);
-  let ip = (/inet (\d+\.\d+\.\d+\.\d+)\//.exec(r.out) || [])[1];
-  if (!ip) { r = await adb(['-s', serial, 'shell', 'ip', 'route'], 10000); ip = (/src (\d+\.\d+\.\d+\.\d+)/.exec(r.out) || [])[1]; }
+async function phUsbWifi(serial) { // put the phone in classic TCP mode (port 5555): unlike Wireless debugging, Android does not switch it off when Wi-Fi blips
+  if (!/^[\w.:-]+$/.test(serial)) throw new Error('Bad device');
+  let ip = (/^([\d.]+):\d+$/.exec(serial) || [])[1]; // already connected over Wi-Fi: we know the address
+  if (!ip) {
+    let r = await adb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'], 10000);
+    ip = (/inet (\d+\.\d+\.\d+\.\d+)\//.exec(r.out) || [])[1];
+    if (!ip) { r = await adb(['-s', serial, 'shell', 'ip', 'route'], 10000); ip = (/src (\d+\.\d+\.\d+\.\d+)/.exec(r.out) || [])[1]; }
+  }
   if (!ip) throw new Error("Could not find the phone's Wi-Fi address. Turn Wi-Fi on (same network as this computer) and try again.");
-  await adb(['-s', serial, 'tcpip', '5555'], 10000);
-  await new Promise(res => setTimeout(res, phWait(1800)));
   const hp = ip + ':5555';
-  r = await adb(['connect', hp], 10000);
-  if (!/connected to/i.test(r.text) || /cannot|failed|unable/i.test(r.text)) throw new Error(friendlyAdb(r.text));
+  if (serial !== hp) await adb(['-s', serial, 'tcpip', '5555'], 10000);
+  let r2 = { text: '' };
+  for (let i = 0; i < 5; i++) { // the phone's adb restarts first, which takes a moment
+    await new Promise(res => setTimeout(res, phWait(i ? 1500 : 1800)));
+    r2 = await adb(['connect', hp], 10000);
+    if (/(connected to|already connected)/i.test(r2.text) && !/cannot|failed|unable/i.test(r2.text)) break;
+    r2 = { text: r2.text, bad: true };
+  }
+  if (r2.bad || !/(connected to|already connected)/i.test(r2.text)) throw new Error(friendlyAdb(r2.text));
   phRemember(hp, (lastDevices.find(d => d.serial === serial) || {}).model);
+  const m = mirrors.get(serial); if (m && m.serial !== hp) rekey(m, hp); // a running mirror carries on at the new address
   return hp;
 }
 async function phHandle(what, a) {
