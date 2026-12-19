@@ -1824,7 +1824,7 @@ function arServe(req, res) {
   const seg = parts[1] || '';
   if (!seg && req.method === 'GET') {
     try { arPage = arPage || fs.readFileSync(path.join(__dirname, 'arpage.html')); } catch { return plain(500); }
-    res.writeHead(200, { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'" });
+    res.writeHead(200, { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; media-src data: blob:; frame-ancestors 'none'" });
     return res.end(arPage);
   }
   if (seg === 'api' && parts[2] === 'status') return json(200, { state: c.state === 'blocked' ? 'denied' : c.state });
