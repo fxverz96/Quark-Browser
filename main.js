@@ -1722,6 +1722,7 @@ function openShare() {
 const AR_URL = page('audiorelay.html'), CAP_URL = page('audiocap.html'), AR_RATE = 48000;
 const arCfg = () => (settings.get().audio ||= { ask: true, mute: false });
 const ar = { srv: null, port: 0, token: '', addrIdx: 0, url: '', qr: '', last: 0, idle: 0, stopTm: 0, clients: new Map(), cap: null, capState: 'off', capErr: '', level: 0 };
+const AR_SIL = Buffer.alloc(960 * 4); // 20 ms of silence
 const arListeners = () => { let n = 0; for (const c of ar.clients.values()) n += c.streams.size; return n; };
 function arState() {
   return { running: !!ar.srv, url: ar.url, qr: ar.qr, addrs: lanAddrs(), addrIdx: ar.addrIdx, ask: arCfg().ask !== false, mute: !!arCfg().mute,
@@ -1775,7 +1776,7 @@ function arSync() { // sound is captured only while at least one phone is listen
   clearTimeout(ar.stopTm);
   if (!ar.srv) return;
   if (arListeners() > 0) { if (ar.capState === 'off') arCapStart(); }
-  else if (ar.capState === 'on') ar.stopTm = setTimeout(() => { if (!arListeners()) arCapStop(); }, 4000);
+  else if (ar.capState === 'on') ar.stopTm = setTimeout(() => { if (!arListeners()) arCapStop(); }, arCfg().mute ? 4000 : 20000); // a short break (phone app switch, Wi-Fi blip) must not end it
 }
 function arChunk(buf) {
   for (const c of ar.clients.values()) for (const res of c.streams) { if (res.writableLength > 262144) continue; res.write(buf); } // a phone that falls ~1.4 s behind just skips ahead
@@ -1791,10 +1792,12 @@ async function arStart() {
   srv.on('error', () => {});
   ar.srv = srv; ar.port = srv.address().port; ar.token = crypto.randomBytes(12).toString('base64url'); ar.addrIdx = 0; ar.last = Date.now(); ar.clients.clear(); ar.capErr = '';
   await arMakeUrl();
+  // while sound is not being captured (nothing playing yet, or capture starting) keep the phone's stream alive with silence, so it never looks dead
+  ar.sil = setInterval(() => { if (ar.capState !== 'on' && arListeners()) arChunk(AR_SIL); }, 20);
   ar.idle = setInterval(() => { if (!arListeners() && Date.now() - ar.last > 30 * 60 * 1000) { arStop(); shNotify('Audio Relay stopped', 'Nobody listened for 30 minutes, so it was switched off.'); } }, 60000);
 }
 async function arStop() {
-  clearInterval(ar.idle);
+  clearInterval(ar.idle); clearInterval(ar.sil);
   for (const c of ar.clients.values()) for (const res of c.streams) { try { res.end(); } catch {} }
   if (ar.srv) { try { ar.srv.close(); ar.srv.closeAllConnections && ar.srv.closeAllConnections(); } catch {} }
   ar.srv = null; ar.url = ''; ar.qr = ''; ar.clients.clear();
@@ -1848,6 +1851,7 @@ async function arIpc(what, a, e) {
       case 'arAddr': { if (ar.srv && Number.isInteger(a) && a >= 0 && a < lanAddrs().length) { ar.addrIdx = a; await arMakeUrl(); } return arState(); }
       case 'arAsk': arCfg().ask = !!a; settings.save(); return arState();
       case 'arMute': { arCfg().mute = !!a; settings.save(); if (ar.capState === 'on') { await arCapStop(); arSync(); } return arState(); }
+      case 'arTestTone': if (testMode() && ar.cap && !ar.cap.isDestroyed()) await ar.cap.webContents.executeJavaScript(`setTone(${a ? 1 : 0})`); return {}; // tests only
       case 'arAllow': { const c = ar.clients.get(String(a && a.id)); if (c) { c.state = a.ok ? 'allowed' : 'blocked'; if (!a.ok) { for (const r of c.streams) { try { r.end(); } catch {} } } } arPush(); return arState(); }
     }
   } catch (err) { return { error: String(err.message || err) }; }
@@ -1857,6 +1861,74 @@ function openAudioRelay() {
   if (openPanel) showPanel(null);
   if (t) switchTab(t.id); else newTab(AR_URL, { profile: 'default' });
 }
+
+
+/* ---------- Selection menu (Open / Translate / Copy / Cut / Select all) and Bangla translation of the selected text ---------- */
+const isTabWc = wc => tabs.some(t => t.view.webContents === wc);
+const trCache = new Map();
+function chunkText(t, max) { // cut at line ends / sentence ends so each request stays small and the pieces join back cleanly
+  const out = []; let rest = t;
+  while (rest.length > max) {
+    let i = Math.max(rest.lastIndexOf('\n', max), rest.lastIndexOf('. ', max) + 1, rest.lastIndexOf('। ', max) + 1, rest.lastIndexOf('? ', max) + 1, rest.lastIndexOf('! ', max) + 1);
+    if (i < max * 0.4) i = rest.lastIndexOf(' ', max); if (i < max * 0.4) i = max;
+    out.push(rest.slice(0, i)); rest = rest.slice(i);
+  }
+  if (rest) out.push(rest); return out;
+}
+async function gChunk(c) { // one piece through Google Translate (the language is detected automatically)
+  const base = (testMode() && process.env.SH_TRANSLATE_URL) || 'https://translate.googleapis.com/translate_a/single';
+  const r = await eNet.fetch(`${base}?client=gtx&sl=auto&tl=bn&dt=t&q=${encodeURIComponent(c)}`, { signal: AbortSignal.timeout(9000) });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = JSON.parse(new TextDecoder('utf-8').decode(await r.arrayBuffer()));
+  const text = (Array.isArray(j[0]) ? j[0] : []).map(x => (x && x[0]) || '').join('');
+  if (!text.trim()) throw new Error('empty');
+  return { text, from: typeof j[2] === 'string' ? j[2] : '' };
+}
+async function bChunk(c) { // a second free service, only for a piece the first one could not do (it takes short pieces)
+  const base = (testMode() && process.env.SH_TRANSLATE2_URL) || 'https://api.mymemory.translated.net/get';
+  let out = '';
+  for (const p of chunkText(c, 450)) {
+    const r = await eNet.fetch(`${base}?q=${encodeURIComponent(p)}&langpair=Autodetect%7Cbn`, { signal: AbortSignal.timeout(9000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = JSON.parse(new TextDecoder('utf-8').decode(await r.arrayBuffer()));
+    out += (j.responseData && j.responseData.translatedText) || '';
+  }
+  if (!out.trim()) throw new Error('empty');
+  return { text: out, from: '' };
+}
+async function translateAll(text) { // piece by piece; each piece gets three tries before the backup is used for that piece only
+  let out = '', from = '';
+  for (const c of chunkText(text, 1200)) {
+    let r = null;
+    for (let i = 0; i < 3 && !r; i++) { try { r = await gChunk(c); } catch (e) { try { fs.appendFileSync(path.join(app.getPath('userData'), 'error.log'), `${new Date().toISOString()} translate (try ${i + 1}, ${c.length} chars): ${e.message || e}${e.cause ? ' / ' + (e.cause.code || e.cause.message) : ''}\n`); } catch {} } }
+    if (!r) r = await bChunk(c);
+    out += (out && !/\s$/.test(out) && !/^\s/.test(r.text) ? ' ' : '') + r.text; if (!from && r.from) from = r.from;
+  }
+  return { text: out.trim(), from };
+}
+ipcMain.handle('qs-cfg', e => (isTabWc(e.sender) ? settings.get().selMenu !== false : false));
+ipcMain.handle('qs-translate', async (e, text) => {
+  if (!isTabWc(e.sender) || typeof text !== 'string') return { error: 'Not available here.' };
+  let t = text.trim(), cut = false; if (!t) return { error: 'Nothing selected.' };
+  if (t.length > 5000) { t = t.slice(0, 5000); cut = true; }
+  const hit = trCache.get(t); if (hit) return { ...hit, cut };
+  try {
+    const r = await translateAll(t);
+    trCache.set(t, r); if (trCache.size > 100) trCache.delete(trCache.keys().next().value);
+    return { ...r, cut };
+  } catch { return { error: 'Could not translate right now. Check the internet connection and try again.' }; }
+});
+ipcMain.on('qs-act', (e, act) => {
+  if (!isTabWc(e.sender)) return; const wc = e.sender;
+  if (act === 'copy') wc.copy(); else if (act === 'cut') wc.cut(); else if (act === 'paste') wc.paste(); else if (act === 'selectAll') wc.selectAll();
+});
+ipcMain.on('qs-clip', (e, t) => { if (isTabWc(e.sender) && typeof t === 'string' && t.length < 20000) clipboard.writeText(t); });
+ipcMain.on('qs-open', (e, a) => {
+  const tab = tabs.find(t => t.view.webContents === e.sender); if (!tab || !a) return;
+  const link = /^https?:\/\//i.test(String(a.link || '')) ? String(a.link) : '';
+  const raw = String(link || a.text || '').trim().slice(0, 2000); if (!raw) return;
+  newTab(gate(toUrl(raw)), { profile: tab.profile });
+});
 
 /* ---------- Session restore: reopen the tabs that were open last time ---------- */
 let sessionReady = false, sesTimer = null;
@@ -2272,10 +2344,12 @@ ipcMain.handle('data', (e, what, a) => {
     case 'ltMode': liveCfg().separate = !!a; settings.save(); liveStop(false); if (live.proc) { try { live.proc.kill(); } catch {} } placeLive(); break;
     case 'phInit': case 'phInstall': case 'phDevices': case 'phDiscover': case 'phPair': case 'phConnect': case 'phUsbWifi': case 'phStart': case 'phStop': case 'phForget': case 'phQrStart': case 'phQrPoll': case 'phQrStop': case 'phDiag': case 'phFirewall': return phHandle(what, a);
     case 'shState': case 'shStart': case 'shStop': case 'shAddr': case 'shAsk': case 'shAdd': case 'shAddPaths': case 'shRemove': case 'shAllow': case 'shOpen': case 'shShow': case 'shFolder': return shIpc(what, a, e);
-    case 'arState': case 'arStart': case 'arStop': case 'arAddr': case 'arAsk': case 'arMute': case 'arAllow': return arIpc(what, a, e);
+    case 'arState': case 'arStart': case 'arStop': case 'arAddr': case 'arAsk': case 'arMute': case 'arAllow': case 'arTestTone': return arIpc(what, a, e);
     case 'suggest': return suggest(a, pf(e));
     case 'suggestMore': { const q = String(a || ''), p = pf(e); return onlineSuggest(q).then(on => (on.length ? mergeSg(suggest(q, p), on, q) : [])); }
     case 'getSuggestNet': return settings.get().suggestNet !== false;
+    case 'getSelMenu': return settings.get().selMenu !== false;
+    case 'setSelMenu': settings.get().selMenu = !!a; settings.save(); for (const t of tabs) { try { t.view.webContents.send('qs-cfg', !!a); } catch {} } break;
     case 'setSuggestNet': settings.get().suggestNet = !!a; settings.save(); break;
     case 'recentSearches': return settings.get().suggest === false ? [] : searchOf(pf(e)).get().slice(0, 6).map(x => ({ type: 'search', text: x.q, sub: '' }));
     case 'getStartup': return settings.get().startup || 'continue';

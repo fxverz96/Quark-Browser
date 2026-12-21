@@ -17,6 +17,8 @@ const code = `class P extends AudioWorkletProcessor {
   }
 }
 registerProcessor('pcm', P);`;
+let toneGain = null;
+function setTone(on) { if (toneGain) toneGain.gain.value = on ? 0.3 : 0; } // tests only
 let ctx = null, stream = null, node = null, tm = 0, peak = 0;
 async function stopCapture() {
   clearInterval(tm); tm = 0;
@@ -32,7 +34,7 @@ async function startCapture(o) {
     await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
     node = new AudioWorkletNode(ctx, 'pcm', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' });
     let src;
-    if (o.test) { const osc = ctx.createOscillator(); osc.frequency.value = 440; const g = ctx.createGain(); g.gain.value = 0.3; osc.connect(g); osc.start(); src = g; } // tests only
+    if (o.test) { const osc = ctx.createOscillator(); osc.frequency.value = 440; const g = ctx.createGain(); g.gain.value = 0.3; toneGain = g; osc.connect(g); osc.start(); src = g; } // tests only
     else {
       stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
       stream.getVideoTracks().forEach(t => { t.stop(); stream.removeTrack(t); });   // only the sound is wanted
