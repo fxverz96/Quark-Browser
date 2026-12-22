@@ -10,6 +10,8 @@ body{font:13px "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--
 .tab{flex:0 1 auto;max-width:190px;min-width:44px;height:34px;display:flex;align-items:center;gap:8px;padding:0 6px 0 12px;border-radius:10px 10px 0 0;color:var(--dim)}
 .tab:hover{background:var(--hov)}
 .tab.active{background:var(--bar);color:var(--txt)}
+.tab.pchip{background:var(--bar);color:var(--txt);box-shadow:inset 0 -2px 0 #2dd4bf;cursor:pointer}
+.tab .plogo{width:16px;height:16px;flex:none;display:block;border-radius:50%;overflow:hidden;font:700 10px/16px sans-serif;text-align:center;color:#fff}.tab .plogo svg,.tab .plogo img{width:100%;height:100%;display:block}
 .tab span{flex:0 1 auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .tab img,.tab i{width:16px;height:16px;flex:none;border-radius:4px}
 .dot{background:var(--hov)}
@@ -95,7 +97,10 @@ hub.onFocusUrl(() => { $('url').focus(); });
 
 function render() {
   const cur = S.tabs.find(t => t.id === S.active) || {};
-  setH($('tabs'), S.tabs.map(t =>
+  const TABAPPS = ['livetv', 'phone', 'share', 'audio'];                       // these open as ordinary tabs; the others float as a panel
+  const ps = S.panel && !TABAPPS.includes(S.panel) ? (S.side || []).find(x => x.id === S.panel) : null;
+  const chip = ps ? `<div class="tab pchip" data-s="${esc(ps.id)}" title="${esc(ps.name)} (click to hide)"><span class="plogo" style="background:${LOGOS[ps.id] ? 'none' : ps.icon ? 'var(--hov)' : esc(ps.color)}">${LOGOS[ps.id] || (ps.icon ? `<img src="${esc(ps.icon)}">` : esc(ps.name[0].toUpperCase()))}</span><span>${esc(ps.name)}</span><b class="x" data-s="${esc(ps.id)}">✕</b></div>` : '';
+  setH($('tabs'), chip + S.tabs.map(t =>
     `<div class="tab${t.id === S.active ? ' active' : ''}" data-id="${t.id}">` +
     (t.profile && t.profile !== 'default' ? `<i class="pdot" style="background:${esc(pc(t.profile))}"></i>` : '') +
     (t.loading ? '<i class="spin"></i>' : t.icon ? `<img src="${esc(t.icon)}">` : '<i class="dot"></i>') +
@@ -126,8 +131,9 @@ function render() {
 }
 
 $('tabs').addEventListener('click', e => {
-  const x = e.target.closest('[data-x]'), t = e.target.closest('[data-id]');
-  if (x) cmd('close', +x.dataset.x);
+  const x = e.target.closest('[data-x]'), t = e.target.closest('[data-id]'), p = e.target.closest('[data-s]');
+  if (p) cmd('side', p.dataset.s);                           // the open side-panel chip: click it to hide the panel
+  else if (x) cmd('close', +x.dataset.x);
   else if (t) cmd('switch', +t.dataset.id);
   else if (e.target.id === 'plus') cmd('new');
 });

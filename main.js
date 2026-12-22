@@ -228,12 +228,19 @@ function layout() {
   }
 }
 
+// Quark's own pages never report a favicon, so give them one: their sidebar logo, or the Quark logo
+function iconFor(t) {
+  const u = t.view.webContents.getURL();
+  if (!internal(u)) return t.icon || '';
+  for (const [base, f] of [[LIVE_URL, 'icons/livetv.svg'], [PHONE_URL, 'icons/phone.svg'], [SHARE_URL, 'icons/share.svg'], [AR_URL, 'icons/audio.svg']]) if (u.startsWith(base)) return page(f);
+  return page('icon.png');
+}
 function push() {
   if (!win || win.isDestroyed()) return;
   saveSession();
   const wc = cur(), nav = wc?.navigationHistory, u = wc?.getURL() || '';
   win.webContents.send('state', {
-    active, tabs: tabs.map(({ id, title, icon, loading, profile }) => ({ id, title, icon, loading, profile })),
+    active, tabs: tabs.map(t => ({ id: t.id, title: t.title, icon: iconFor(t), loading: t.loading, profile: t.profile })),
     url: internal(u) ? '' : u, secure: u.startsWith('https:') ? 'https' : u.startsWith('http:') ? 'http' : '', canBack: !!nav?.canGoBack(), canFwd: !!nav?.canGoForward(),
     starred: bookmarks.get().some(b => b.url === u), blocked, adblock,
     dl: downloads.filter(d => d.state === 'progressing').length, dlUnseen,
