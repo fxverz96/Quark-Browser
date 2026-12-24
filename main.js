@@ -242,7 +242,7 @@ function push() {
   win.webContents.send('state', {
     active, tabs: tabs.map(t => ({ id: t.id, title: t.title, icon: iconFor(t), loading: t.loading, profile: t.profile })),
     url: internal(u) ? '' : u, secure: u.startsWith('https:') ? 'https' : u.startsWith('http:') ? 'http' : '', canBack: !!nav?.canGoBack(), canFwd: !!nav?.canGoForward(),
-    starred: bookmarks.get().some(b => b.url === u), blocked, adblock,
+    starred: bookmarks.get().some(b => b.url === u), blocked, adblock, translated: !!(tab() && tab().pt), canTranslate: /^https?:/i.test(u),
     dl: downloads.filter(d => d.state === 'progressing').length, dlUnseen,
     dlPct: (() => { const a = downloads.filter(d => d.state === 'progressing'), t = a.reduce((x, d) => x + (d.total || 0), 0), r = a.reduce((x, d) => x + (d.received || 0), 0); return t > 0 ? Math.min(100, Math.round(r / t * 100)) : -1; })(),
     side: side().map(({ id, name, icon, color }) => ({ id, name, icon, color })), panel: openPanel || (live.tabId && active === live.tabId ? 'livetv' : null),
@@ -392,11 +392,15 @@ async function setupAdblock() {
   const YT_HOST = /(^|\.)(youtube\.com|youtu\.be|googlevideo\.com|ytimg\.com|ggpht\.com|youtube-nocookie\.com)$/;
   const host = u => { try { return new URL(u).hostname; } catch { return ''; } };
   const ytSkip = u => !settings.get().ytAds && YT_HOST.test(host(u || ''));
+  // sign-in pages need their bot checks (captchas) to load; X's own login also broke with the blocker on, so the blocker leaves them alone
+  const SAFE_HOST = /(^|\.)(arkoselabs\.com|funcaptcha\.com|hcaptcha\.com|recaptcha\.net|challenges\.cloudflare\.com|x\.com|twitter\.com|twimg\.com)$/;
+  const safeUrl = u => SAFE_HOST.test(host(u || '')) || /(google\.com|gstatic\.com)\/recaptcha\//.test(u || '');
+  const skipAll = u => ytSkip(u) || safeUrl(u);
   const pageUrl = d => { try { return d.webContents?.getURL() || ''; } catch { return ''; } };
   const cos = blocker.onInjectCosmeticFilters.bind(blocker);
-  blocker.onInjectCosmeticFilters = (e, url, msg) => ytSkip(url) ? undefined : cos(e, url, msg);
+  blocker.onInjectCosmeticFilters = (e, url, msg) => skipAll(url) ? undefined : cos(e, url, msg);
   const bef = blocker.onBeforeRequest.bind(blocker);
-  blocker.onBeforeRequest = (d, cb) => (ytSkip(d.url) || ytSkip(d.referrer) || ytSkip(pageUrl(d))) ? cb({}) : bef(d, cb);
+  blocker.onBeforeRequest = (d, cb) => (skipAll(d.url) || skipAll(d.referrer) || skipAll(pageUrl(d))) ? cb({}) : bef(d, cb);
   blocker.on('request-blocked', () => { blocked++; clearTimeout(pt); pt = setTimeout(push, 500); });
   if (adblock) for (const id of ready) blockIn(sesOf(id));
 }
@@ -1913,6 +1917,44 @@ async function translateAll(text) { // piece by piece; each piece gets three tri
   }
   return { text: out.trim(), from };
 }
+const SEP = '\n§§§\n';
+let trBusy = 0; const trWait = [];
+async function trSlot() { if (trBusy >= 3) await new Promise(r => trWait.push(r)); trBusy++; }
+function trDone() { trBusy--; const w = trWait.shift(); if (w) w(); }
+let trFails = 0, trPause = 0; // circuit breaker for whole-page translation: after 3 failed groups in a row, no requests for 15 s
+async function translateMany(arr) {
+  if (Date.now() < trPause) throw new Error('paused');
+  try { const out = await translateManyRaw(arr); trFails = 0; return out; }
+  catch (e) { if (++trFails >= 3) { trPause = Date.now() + 15000; trFails = 0; } throw e; }
+}
+async function translateManyRaw(arr) { // many short texts in as few requests as possible; if the answer does not split back cleanly, split the group in two and retry
+  const res = new Array(arr.length), todo = [];
+  arr.forEach((t, i) => { const h = trCache.get(t); if (h) res[i] = h.text; else todo.push(i); });
+  if (!todo.length) return res;
+  const texts = todo.map(i => arr[i]);
+  const run = async list => {
+    if (list.length === 1) return [(await translateAll(list[0])).text];
+    const r = await translateAll(list.join(SEP));
+    const parts = r.text.split(/\s*§\s*§\s*§\s*/);
+    if (parts.length === list.length) return parts.map(x => x.trim());
+    const mid = list.length >> 1; return [...await run(list.slice(0, mid)), ...await run(list.slice(mid))];
+  };
+  const out = await run(texts);
+  todo.forEach((i, k) => { res[i] = out[k]; trCache.set(arr[i], { text: out[k], from: '' }); if (trCache.size > 3000) trCache.delete(trCache.keys().next().value); });
+  return res;
+}
+ipcMain.on('pt-off', e => { const t = tabs.find(x => x.view.webContents === e.sender); if (t && t.pt) { t.pt = false; t.view.webContents.send('pt-set', false); push(); } }); // the "Show original" button inside the page
+ipcMain.handle('pt-init', e => { const t = tabs.find(x => x.view.webContents === e.sender); return !!(t && t.pt); });
+ipcMain.handle('pt-tr', async (e, arr) => {
+  if (!isTabWc(e.sender) || !Array.isArray(arr) || arr.length > 40 || arr.some(x => typeof x !== 'string' || x.length > 1500)) return { error: 'bad' };
+  await trSlot();
+  try { return { out: await translateMany(arr) }; } catch { return { error: 'fail' }; } finally { trDone(); }
+});
+function togglePageTranslate() {
+  const t = tab(); if (!t) return; const u = t.view.webContents.getURL();
+  if (!/^https?:/i.test(u)) return;
+  t.pt = !t.pt; t.view.webContents.send('pt-set', t.pt); push();
+}
 ipcMain.handle('qs-cfg', e => (isTabWc(e.sender) ? settings.get().selMenu !== false : false));
 ipcMain.handle('qs-translate', async (e, text) => {
   if (!isTabWc(e.sender) || typeof text !== 'string') return { error: 'Not available here.' };
@@ -2226,6 +2268,7 @@ ipcMain.on('cmd', (e, c, a) => {
     case 'close': closeTab(a); break;
     case 'switch': switchTab(a); break;
     case 'star': toggleBookmark(); break;
+    case 'pageTranslate': togglePageTranslate(); break;
     case 'shield': toggleAdblock(); break;
     case 'internal': openInternal(a); break;
     case 'menu': showMenu(a); break;

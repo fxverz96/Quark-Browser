@@ -151,3 +151,121 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
   addEventListener('blur', () => { if (!card && bar) hide(); });
   window.__qs = { state: () => ({ visible: !!bar, labels: bar ? [...bar.children].map(c => c.dataset.label) : [], card: card ? card.innerText : '', top: bar ? bar.style.top : '', left: bar ? bar.style.left : '' }), click: label => { const b = bar && [...bar.children].find(c => c.dataset.label === label); if (b) b.click(); return !!b; }, closeCard: hide };
 }
+
+// Whole-page translation to Bangla (toolbar button). Text is translated as it comes near the screen, so scrolling keeps
+// translating by itself; new content added by the site is picked up too; the button again puts back the original.
+if (window === window.top && /^https?:$/.test(location.protocol)) {
+  let on = false, io = null, mo = null, tmo = null, phost = null, pill = null, label = null, timer = 0, busy = 0, errs = 0, cool = 0, total = 0, titleOrig = null, titleOurs = null, startedAt = 0;
+  const pending = new Map(), queue = new Set(), orig = new Map(), ours = new Map(), done = new WeakSet(), attrs = [];
+  const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|INPUT|SELECT|OPTION|CODE|PRE|KBD|SAMP|CANVAS|IFRAME|TEMPLATE|HEAD|TITLE|OBJECT|EMBED|SVG)$/i;
+  const hasBn = s => (s.match(/[\u0980-\u09FF]/g) || []).length > s.length * 0.3;
+  const wanted = s => /\p{L}/u.test(s) && s.trim().length > 1 && !hasBn(s);
+  function okNode(n) {
+    if (n.nodeType !== 3 || !n.nodeValue || !wanted(n.nodeValue)) return false;
+    const p = n.parentElement; if (!p || SKIP.test(p.tagName) || p instanceof SVGElement || p.isContentEditable) return false;
+    if (p.closest && p.closest('[translate="no"],.notranslate,[contenteditable="true"],pre,code')) return false;
+    return true;
+  }
+  const css = (el, o) => { for (const k in o) el.style.setProperty(k, o[k], 'important'); return el; };
+  function drawPill(msg, err) {
+    if (!on) return;
+    if (!phost || !phost.isConnected) {
+      phost = document.createElement('div'); css(phost, { all: 'initial', position: 'fixed', left: '50%', bottom: '16px', transform: 'translateX(-50%)', 'z-index': '2147483646' });
+      const root = phost.attachShadow({ mode: 'closed' });
+      pill = document.createElement('div'); css(pill, { display: 'flex', 'align-items': 'center', gap: '10px', padding: '7px 8px 7px 14px', background: '#222a3c', color: '#f1f5f9', font: '13px/1.3 "Segoe UI","Nirmala UI",system-ui,sans-serif', 'border-radius': '20px', 'box-shadow': '0 6px 20px rgba(0,0,0,.4), 0 0 0 1px rgba(255,255,255,.08)', 'white-space': 'nowrap' });
+      label = document.createElement('span'); pill.appendChild(label);
+      const b = document.createElement('span'); b.textContent = 'Show original'; css(b, { cursor: 'pointer', padding: '5px 11px', 'border-radius': '14px', background: 'rgba(255,255,255,.12)', color: '#5eead4', 'font-weight': '600' });
+      b.addEventListener('click', () => ipc.send('pt-off'));
+      pill.appendChild(b); root.appendChild(pill); (document.documentElement || document.body).appendChild(phost);
+    }
+    label.textContent = msg; css(label, { color: err ? '#fca5a5' : '#f1f5f9' });
+  }
+  const status = () => drawPill(errs >= 3 ? 'Could not translate (check the internet)' : (busy || queue.size ? 'Translating to Bangla…' : 'Translated to Bangla'), errs >= 3);
+  function track(n) {
+    if (!on || done.has(n)) return; const p = n.parentElement; if (!p) return;
+    let set = pending.get(p); if (!set) { set = new Set(); pending.set(p, set); }
+    set.add(n); io.observe(p);
+  }
+  function trackAttrs(el) {
+    for (const a of ['placeholder', 'title', 'alt']) { const v = el.getAttribute && el.getAttribute(a); if (v && wanted(v) && !attrs.some(x => x.el === el && x.a === a)) { attrs.push({ el, a, raw: v, state: 0 }); queue.add(attrs[attrs.length - 1]); } }
+  }
+  function scan(root) {
+    if (root.nodeType === 3) { if (okNode(root)) track(root); return; }
+    if (root.nodeType !== 1 || SKIP.test(root.tagName) || root === phost) return;
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: x => okNode(x) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+    let x; while ((x = w.nextNode())) track(x);
+    for (const el of [root, ...root.querySelectorAll('[placeholder],[title],[alt]')]) trackAttrs(el);
+    kick();
+  }
+  function kick() { clearTimeout(timer); timer = setTimeout(pump, 60); }
+  function pump() {
+    if (Date.now() < cool) { clearTimeout(timer); timer = setTimeout(pump, cool - Date.now() + 50); status(); return; }   // the service keeps failing: wait before trying again
+    while (on && busy < 2 && queue.size) {
+      const batch = []; let chars = 0;
+      for (const it of queue) {
+        const raw = it.nodeType === 3 ? it.nodeValue : it.raw; if (it.nodeType === 3 && (!it.isConnected || ours.get(it) === raw)) { queue.delete(it); continue; }
+        const text = raw.trim().replace(/\s+/g, ' '); batch.push({ it, raw, text }); queue.delete(it); chars += text.length;
+        if (batch.length >= 30 || chars >= 2200) break;
+      }
+      if (!batch.length) break;
+      send(batch);
+    }
+    status();
+  }
+  async function send(batch) {
+    busy++; status();
+    try {
+      const r = await ipc.invoke('pt-tr', batch.map(b => b.text));
+      if (!on) return;
+      if (!r || r.error || !r.out || r.out.length !== batch.length) throw new Error('x');
+      errs = 0;
+      batch.forEach((b, i) => {
+        const out = String(r.out[i] || '').trim(); if (!out) return;
+        if (b.it.nodeType === 3) {
+          if (!b.it.isConnected || b.it.nodeValue !== b.raw) return;                    // the site changed it meanwhile: it will be picked up again
+          const lead = (b.raw.match(/^\s*/) || [''])[0], trail = (b.raw.match(/\s*$/) || [''])[0], val = lead + out + trail;
+          orig.set(b.it, b.raw); ours.set(b.it, val); done.add(b.it); b.it.nodeValue = val; total++;
+        } else if (b.it.el.isConnected && b.it.el.getAttribute(b.it.a) === b.it.raw) { b.it.state = 1; b.it.el.setAttribute(b.it.a, out); b.it.out = out; }
+      });
+    } catch {
+      errs++; if (errs >= 3) cool = Date.now() + 15000;                          // three failures in a row: pause 15 s, then try once more
+      for (const b of batch) if (b.it.nodeType !== 3 || (b.it.isConnected && b.it.nodeValue === b.raw)) queue.add(b.it);   // keep them for the next try
+    } finally { busy--; if (on) { status(); if (queue.size) kick(); } }
+  }
+  function titleNow() {
+    if (!on || !document.title || document.title === titleOurs || !wanted(document.title)) return;
+    const raw = document.title; if (titleOrig === null || titleOurs === null || raw !== titleOurs) titleOrig = raw;
+    ipc.invoke('pt-tr', [raw.trim()]).then(r => { if (on && r && r.out && r.out[0] && document.title === raw) { titleOurs = r.out[0]; document.title = titleOurs; } }).catch(() => {});
+  }
+  function start() {
+    if (on) return; on = true; errs = 0; total = 0; startedAt = Date.now();
+    io = new IntersectionObserver(es => {
+      for (const e of es) { if (!e.isIntersecting) continue; io.unobserve(e.target); const set = pending.get(e.target); pending.delete(e.target); if (set) for (const n of set) if (n.isConnected) queue.add(n); }
+      kick();
+    }, { rootMargin: '1400px 0px 1800px 0px' });         // translate what is on screen and about two screens ahead/behind
+    scan(document.body || document.documentElement);
+    mo = new MutationObserver(ms => {
+      for (const m of ms) {
+        if (m.type === 'characterData') { const n = m.target; if (ours.get(n) === n.nodeValue) continue; done.delete(n); orig.delete(n); ours.delete(n); if (okNode(n)) track(n); }
+        else for (const a of m.addedNodes) if (a !== phost) scan(a);
+      }
+      kick();
+    });
+    mo.observe(document.body || document.documentElement, { childList: true, subtree: true, characterData: true });
+    const te = document.querySelector('title'); if (te) { tmo = new MutationObserver(titleNow); tmo.observe(te, { childList: true, characterData: true, subtree: true }); }
+    titleNow(); drawPill('Translating to Bangla…'); kick();
+  }
+  function stop() {
+    if (!on) return; on = false;
+    try { io.disconnect(); } catch {} try { mo.disconnect(); } catch {} try { tmo && tmo.disconnect(); } catch {}
+    for (const [n, v] of orig) if (n.isConnected && ours.get(n) === n.nodeValue) n.nodeValue = v;
+    for (const x of attrs) if (x.state === 1 && x.el.getAttribute(x.a) === x.out) x.el.setAttribute(x.a, x.raw);
+    if (titleOrig !== null && document.title === titleOurs) document.title = titleOrig;
+    orig.clear(); ours.clear(); pending.clear(); queue.clear(); attrs.length = 0; titleOrig = titleOurs = null; busy = 0;
+    if (phost) { phost.remove(); phost = null; }
+  }
+  ipc.on('pt-set', (_, v) => (v ? start() : stop()));
+  const init = () => ipc.invoke('pt-init').then(v => { if (v) start(); }).catch(() => {});
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true }); else init();
+  window.__pt = { state: () => ({ on, translated: total, queued: queue.size, busy, errs, pill: label ? label.textContent : '' }) };
+}
