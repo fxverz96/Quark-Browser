@@ -136,7 +136,7 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
       head.firstChild.textContent = same ? 'Already in Bangla' : (LANG[r.from] || r.from || 'Detected') + ' → Bangla';
       body.textContent = same ? text : r.text; css(body, { color: '#f8fafc' });
       const cp = btn('Copy', () => { ipc.send('qs-clip', body.textContent); cp.textContent = 'Copied'; });
-      foot.appendChild(cp); foot.appendChild(mk('span', {}, r.cut ? 'First 5000 characters · via Google Translate' : 'via Google Translate'));
+      foot.appendChild(cp); foot.appendChild(mk('span', {}, (r.cut ? 'First 5000 characters · ' : '') + 'via ' + (r.via || 'Google Translate') + (r.via && r.via !== 'Google Translate' ? ' · natural' : '') + (r.note ? ' · basic (' + r.note + ')' : '')));
       place(card, s.rect);
     }).catch(() => { if (my === translating && card) { body.textContent = 'Could not translate right now.'; css(body, { color: '#fca5a5' }); } });
   }
@@ -155,8 +155,10 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
 // Whole-page translation to Bangla (toolbar button). Text is translated as it comes near the screen, so scrolling keeps
 // translating by itself; new content added by the site is picked up too; the button again puts back the original.
 if (window === window.top && /^https?:$/.test(location.protocol)) {
-  let on = false, io = null, mo = null, tmo = null, phost = null, pill = null, label = null, timer = 0, busy = 0, errs = 0, cool = 0, total = 0, titleOrig = null, titleOurs = null, startedAt = 0;
-  const pending = new Map(), queue = new Set(), orig = new Map(), ours = new Map(), done = new WeakSet(), attrs = [];
+  let on = false, io = null, mo = null, tmo = null, phost = null, pill = null, label = null, timer = 0, busy = 0, errs = 0, cool = 0, big = false, ready = false, modeTxt = '', total = 0, titleOrig = null, titleOurs = null, startedAt = 0;
+  const pending = new Map(), queue = new Set(), orig = new Map(), ours = new Map(), done = new WeakSet(), attrs = [], churn = new WeakMap();
+  // text that changes again and again in the same place (clocks, tickers, live scores) is left alone: translating it would mean endless requests
+  function churning(el) { const now = Date.now(), a = (churn.get(el) || []).filter(t => now - t < 10000); a.push(now); churn.set(el, a); return a.length > 3; }
   const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|INPUT|SELECT|OPTION|CODE|PRE|KBD|SAMP|CANVAS|IFRAME|TEMPLATE|HEAD|TITLE|OBJECT|EMBED|SVG)$/i;
   const hasBn = s => (s.match(/[\u0980-\u09FF]/g) || []).length > s.length * 0.3;
   const wanted = s => /\p{L}/u.test(s) && s.trim().length > 1 && !hasBn(s);
@@ -180,7 +182,7 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
     }
     label.textContent = msg; css(label, { color: err ? '#fca5a5' : '#f1f5f9' });
   }
-  const status = () => drawPill(errs >= 3 ? 'Could not translate (check the internet)' : (busy || queue.size ? 'Translating to Bangla…' : 'Translated to Bangla'), errs >= 3);
+  const status = () => drawPill(errs >= 3 ? 'Could not translate (check the internet)' : (busy || queue.size ? 'Translating to Bangla…' : 'Translated to Bangla' + modeTxt), errs >= 3);
   function track(n) {
     if (!on || done.has(n)) return; const p = n.parentElement; if (!p) return;
     let set = pending.get(p); if (!set) { set = new Set(); pending.set(p, set); }
@@ -199,13 +201,14 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
   }
   function kick() { clearTimeout(timer); timer = setTimeout(pump, 60); }
   function pump() {
+    if (!ready) return;                                                  // wait until we know whether the AI (bigger groups) or the basic service is used
     if (Date.now() < cool) { clearTimeout(timer); timer = setTimeout(pump, cool - Date.now() + 50); status(); return; }   // the service keeps failing: wait before trying again
     while (on && busy < 2 && queue.size) {
       const batch = []; let chars = 0;
       for (const it of queue) {
         const raw = it.nodeType === 3 ? it.nodeValue : it.raw; if (it.nodeType === 3 && (!it.isConnected || ours.get(it) === raw)) { queue.delete(it); continue; }
         const text = raw.trim().replace(/\s+/g, ' '); batch.push({ it, raw, text }); queue.delete(it); chars += text.length;
-        if (batch.length >= 30 || chars >= 2200) break;
+        if (batch.length >= (big ? 60 : 30) || chars >= (big ? 5500 : 2200)) break;   // the AI takes bigger groups: fewer requests, better context
       }
       if (!batch.length) break;
       send(batch);
@@ -215,10 +218,10 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
   async function send(batch) {
     busy++; status();
     try {
-      const r = await ipc.invoke('pt-tr', batch.map(b => b.text));
+      const r = await ipc.invoke('pt-tr', batch.map(b => b.text), { title: titleOrig !== null ? titleOrig : document.title, host: location.hostname });
       if (!on) return;
       if (!r || r.error || !r.out || r.out.length !== batch.length) throw new Error('x');
-      errs = 0;
+      errs = 0; modeTxt = r.mode === 'ai' ? ' · natural (' + (r.via || 'AI') + ')' : (r.note ? ' · basic (' + r.note + ')' : '');
       batch.forEach((b, i) => {
         const out = String(r.out[i] || '').trim(); if (!out) return;
         if (b.it.nodeType === 3) {
@@ -235,10 +238,11 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
   function titleNow() {
     if (!on || !document.title || document.title === titleOurs || !wanted(document.title)) return;
     const raw = document.title; if (titleOrig === null || titleOurs === null || raw !== titleOurs) titleOrig = raw;
-    ipc.invoke('pt-tr', [raw.trim()]).then(r => { if (on && r && r.out && r.out[0] && document.title === raw) { titleOurs = r.out[0]; document.title = titleOurs; } }).catch(() => {});
+    ipc.invoke('pt-tr', [raw.trim()], { title: raw, host: location.hostname }).then(r => { if (on && r && r.out && r.out[0] && document.title === raw) { titleOurs = r.out[0]; document.title = titleOurs; } }).catch(() => {});
   }
   function start() {
-    if (on) return; on = true; errs = 0; total = 0; startedAt = Date.now();
+    if (on) return; on = true; errs = 0; total = 0; startedAt = Date.now(); modeTxt = '';
+    ready = false; ipc.invoke('pt-mode').then(m => { big = m === 'ai'; }).catch(() => {}).finally(() => { ready = true; kick(); });
     io = new IntersectionObserver(es => {
       for (const e of es) { if (!e.isIntersecting) continue; io.unobserve(e.target); const set = pending.get(e.target); pending.delete(e.target); if (set) for (const n of set) if (n.isConnected) queue.add(n); }
       kick();
@@ -246,8 +250,8 @@ if (window === window.top && /^https?:$/.test(location.protocol)) {
     scan(document.body || document.documentElement);
     mo = new MutationObserver(ms => {
       for (const m of ms) {
-        if (m.type === 'characterData') { const n = m.target; if (ours.get(n) === n.nodeValue) continue; done.delete(n); orig.delete(n); ours.delete(n); if (okNode(n)) track(n); }
-        else for (const a of m.addedNodes) if (a !== phost) scan(a);
+        if (m.type === 'characterData') { const n = m.target; if (ours.get(n) === n.nodeValue) continue; done.delete(n); orig.delete(n); ours.delete(n); if (n.parentElement && churning(n.parentElement)) continue; if (okNode(n)) track(n); }
+        else { if (m.target && m.target.nodeType === 1 && m.target !== document.body && m.addedNodes.length && [...m.addedNodes].every(a => a.nodeType === 3) && churning(m.target)) continue; for (const a of m.addedNodes) if (a !== phost) scan(a); }
       }
       kick();
     });

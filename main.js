@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow, desktopCapturer, net: eNet } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, session, shell, dialog, clipboard, nativeTheme, Notification, BaseWindow, desktopCapturer, safeStorage, net: eNet } = require('electron');
 const path = require('path'), fs = require('fs');
 const { pathToFileURL } = require('url');
 const { ElectronBlocker } = require('@ghostery/adblocker-electron');
@@ -1921,10 +1921,80 @@ const SEP = '\n§§§\n';
 let trBusy = 0; const trWait = [];
 async function trSlot() { if (trBusy >= 3) await new Promise(r => trWait.push(r)); trBusy++; }
 function trDone() { trBusy--; const w = trWait.shift(); if (w) w(); }
+/* ---------- Natural Bangla (ভাবানুবাদ) with an AI model: optional, uses the person's own API key ---------- */
+const AI_DEFAULT = { claude: 'claude-haiku-5-5', gemini: 'gemini-flash-latest' }, AI_NAME = { claude: 'Claude', gemini: 'Gemini' };
+const aiCfg = () => { const c = (settings.get().ai ||= { on: false, provider: 'claude', model: {}, keys: {} }); c.model ||= {}; c.keys ||= {}; return c; };
+const aiKey = p => { const k = aiCfg().keys[p]; if (!k || !k.v) return ''; try { return k.enc ? safeStorage.decryptString(Buffer.from(k.v, 'base64')) : Buffer.from(k.v, 'base64').toString('utf8'); } catch { return ''; } };
+function aiSetKey(p, key) {
+  const c = aiCfg();
+  if (!key) { delete c.keys[p]; settings.save(); return; }
+  const enc = safeStorage.isEncryptionAvailable();
+  c.keys[p] = { enc, v: (enc ? safeStorage.encryptString(key) : Buffer.from(key, 'utf8')).toString('base64') }; settings.save(); // on Windows this is encrypted for this Windows account
+}
+const aiModel = p => aiCfg().model[p] || AI_DEFAULT[p];
+function aiErr(kind, status) { const e = new Error(kind); e.kind = kind; e.status = status; return e; }
+const AI_TEXT = { nokey: 'no API key saved', auth: 'the API key was rejected', quota: 'out of credit or request limit reached', bad: 'the model name was not accepted (check it in Settings)', busy: 'the AI service is busy', net: 'could not reach the AI service', format: 'the AI answered in an unexpected form' };
+const AI_PROMPT = 'You translate text from web pages into Bangla (বাংলা) the way a skilled human translator would: ভাবানুবাদ, a faithful rendering of the meaning and tone, never word for word. Write natural, fluent, everyday Bangla that a native reader would take for text originally written in Bangla: reorder and rephrase freely, use idiomatic expressions where they fit, and choose the register that suits the text (news, casual, technical, a short button or menu label). Keep proper names, brand and product names, code, URLs, e-mail addresses, numbers, units and emoji as they are (a very well-known name may be written in Bangla script). Never add explanations, notes or quotation marks of your own.';
+async function aiCall(prov, system, user, maxTokens) {
+  const key = aiKey(prov); if (!key) throw aiErr('nokey');
+  const model = aiModel(prov), base = (testMode() && process.env.SH_AI_URL) || '';
+  let url, init;
+  if (prov === 'claude') {
+    url = (base || 'https://api.anthropic.com') + '/v1/messages';
+    init = { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] }) };
+  } else {
+    url = (base || 'https://generativelanguage.googleapis.com') + `/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    init = { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }], generationConfig: { temperature: 0.3, maxOutputTokens: maxTokens, responseMimeType: 'application/json' } }) };
+  }
+  let r, body;
+  try { r = await eNet.fetch(url, { ...init, signal: AbortSignal.timeout(70000) }); body = await r.text(); } catch { throw aiErr('net'); }
+  if (!r.ok) {
+    const t = r.status, low = body.toLowerCase();
+    throw aiErr(t === 401 || t === 403 ? 'auth' : (t === 429 || /credit|quota|billing|exhausted/.test(low)) ? 'quota' : t === 400 || t === 404 ? 'bad' : 'busy', t);
+  }
+  let j; try { j = JSON.parse(body); } catch { throw aiErr('format'); }
+  return prov === 'claude' ? (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('') : (((j.candidates || [])[0] || {}).content || { parts: [] }).parts.map(p => p.text || '').join('');
+}
+const jsonFrom = (t, open, close) => { t = String(t || '').replace(/```(?:json)?/gi, ''); const a = t.indexOf(open), b = t.lastIndexOf(close); if (a < 0 || b <= a) return null; try { return JSON.parse(t.slice(a, b + 1)); } catch { return null; } };
+let aiDown = { until: 0, msg: '' };
+const aiNote = () => { const c = aiCfg(); return !c.on ? '' : !aiKey(c.provider) ? AI_TEXT.nokey : (aiDown.until > Date.now() ? aiDown.msg : ''); };
+const aiActive = () => { const c = aiCfg(); return c.on && aiKey(c.provider) && Date.now() >= aiDown.until ? c.provider : null; };
+function aiFailed(e) { // a bad key or no credit will not fix itself in a minute; a busy service might
+  const long = ['auth', 'quota', 'bad', 'nokey'].includes(e.kind);
+  aiDown = { until: Date.now() + (long ? 120000 : 15000), msg: AI_TEXT[e.kind] || 'unavailable' };
+}
+const aiCache = new Map();
+async function aiMany(prov, arr, ctx) {
+  const res = new Array(arr.length), todo = [];
+  arr.forEach((t, i) => { const h = aiCache.get(prov + '|' + t); if (h) res[i] = h; else todo.push(i); });
+  if (!todo.length) return res;
+  const run = async list => {
+    const user = `Page: "${String(ctx.title || '').slice(0, 120)}" (${String(ctx.host || '').slice(0, 80)}).\nTranslate every item of the JSON array below. Reply with ONLY a JSON array of strings, the same length and in the same order: item i is the Bangla translation of item i.\n${JSON.stringify(list)}`;
+    const a = jsonFrom(await aiCall(prov, AI_PROMPT, user, 8000), '[', ']');
+    if (a && a.length === list.length && a.every(x => typeof x === 'string')) return a;
+    if (list.length === 1) throw aiErr('format');
+    const mid = list.length >> 1; return [...await run(list.slice(0, mid)), ...await run(list.slice(mid))];   // the answer did not match: split and retry
+  };
+  const out = await run(todo.map(i => arr[i]));
+  todo.forEach((i, k) => { res[i] = out[k].trim(); aiCache.set(prov + '|' + arr[i], res[i]); if (aiCache.size > 3000) aiCache.delete(aiCache.keys().next().value); });
+  return res;
+}
+async function aiOne(prov, text) {
+  const user = 'Translate the text below. Reply with ONLY a JSON object {"lang":"<ISO 639-1 code of the original language>","text":"<the Bangla translation>"}. If the text is already Bangla, use "bn" and repeat it unchanged.\nText:\n' + text;
+  const o = jsonFrom(await aiCall(prov, AI_PROMPT, user, 8000), '{', '}');
+  if (!o || typeof o.text !== 'string' || !o.text.trim()) throw aiErr('format');
+  return { text: o.text.trim(), from: typeof o.lang === 'string' ? o.lang : '' };
+}
+
 let trFails = 0, trPause = 0; // circuit breaker for whole-page translation: after 3 failed groups in a row, no requests for 15 s
-async function translateMany(arr) {
+async function translateMany(arr, ctx = {}) {
+  const prov = aiActive();
+  if (prov) {
+    try { return { out: await aiMany(prov, arr, ctx), mode: 'ai', via: AI_NAME[prov] }; }
+    catch (e) { aiFailed(e); }                                     // fall back to the basic translation below
+  }
   if (Date.now() < trPause) throw new Error('paused');
-  try { const out = await translateManyRaw(arr); trFails = 0; return out; }
+  try { const out = await translateManyRaw(arr); trFails = 0; return { out, mode: 'basic', note: aiNote() }; }
   catch (e) { if (++trFails >= 3) { trPause = Date.now() + 15000; trFails = 0; } throw e; }
 }
 async function translateManyRaw(arr) { // many short texts in as few requests as possible; if the answer does not split back cleanly, split the group in two and retry
@@ -1944,11 +2014,12 @@ async function translateManyRaw(arr) { // many short texts in as few requests as
   return res;
 }
 ipcMain.on('pt-off', e => { const t = tabs.find(x => x.view.webContents === e.sender); if (t && t.pt) { t.pt = false; t.view.webContents.send('pt-set', false); push(); } }); // the "Show original" button inside the page
+ipcMain.handle('pt-mode', e => (isTabWc(e.sender) && aiActive() ? 'ai' : 'basic'));
 ipcMain.handle('pt-init', e => { const t = tabs.find(x => x.view.webContents === e.sender); return !!(t && t.pt); });
-ipcMain.handle('pt-tr', async (e, arr) => {
+ipcMain.handle('pt-tr', async (e, arr, ctx) => {
   if (!isTabWc(e.sender) || !Array.isArray(arr) || arr.length > 40 || arr.some(x => typeof x !== 'string' || x.length > 1500)) return { error: 'bad' };
   await trSlot();
-  try { return { out: await translateMany(arr) }; } catch { return { error: 'fail' }; } finally { trDone(); }
+  try { return await translateMany(arr, { title: ctx && ctx.title, host: ctx && ctx.host }); } catch { return { error: 'fail' }; } finally { trDone(); }
 });
 function togglePageTranslate() {
   const t = tab(); if (!t) return; const u = t.view.webContents.getURL();
@@ -1960,10 +2031,14 @@ ipcMain.handle('qs-translate', async (e, text) => {
   if (!isTabWc(e.sender) || typeof text !== 'string') return { error: 'Not available here.' };
   let t = text.trim(), cut = false; if (!t) return { error: 'Nothing selected.' };
   if (t.length > 5000) { t = t.slice(0, 5000); cut = true; }
-  const hit = trCache.get(t); if (hit) return { ...hit, cut };
+  const hit = trCache.get(t + '|' + (aiActive() ? AI_NAME[aiCfg().provider] : 'Google Translate')); if (hit) return { ...hit, cut };
   try {
-    const r = await translateAll(t);
-    trCache.set(t, r); if (trCache.size > 100) trCache.delete(trCache.keys().next().value);
+    let r, via = 'Google Translate', note = '';
+    const prov = aiActive();
+    if (prov) { try { r = await aiOne(prov, t); via = AI_NAME[prov]; } catch (e) { aiFailed(e); r = null; } }
+    if (!r) { r = await translateAll(t); note = aiNote(); }
+    r = { ...r, via, note };
+    trCache.set(t + '|' + via, r); if (trCache.size > 100) trCache.delete(trCache.keys().next().value);
     return { ...r, cut };
   } catch { return { error: 'Could not translate right now. Check the internet connection and try again.' }; }
 });
@@ -2399,6 +2474,10 @@ ipcMain.handle('data', (e, what, a) => {
     case 'suggestMore': { const q = String(a || ''), p = pf(e); return onlineSuggest(q).then(on => (on.length ? mergeSg(suggest(q, p), on, q) : [])); }
     case 'getSuggestNet': return settings.get().suggestNet !== false;
     case 'getSelMenu': return settings.get().selMenu !== false;
+    case 'getAi': { const c = aiCfg(); return { on: !!c.on, provider: c.provider === 'gemini' ? 'gemini' : 'claude', model: { claude: aiModel('claude'), gemini: aiModel('gemini') }, has: { claude: !!aiKey('claude'), gemini: !!aiKey('gemini') } }; }
+    case 'setAi': { const c = aiCfg(); c.on = !!(a && a.on); if (a && (a.provider === 'claude' || a.provider === 'gemini')) c.provider = a.provider; for (const p of ['claude', 'gemini']) { const m = String((a && a.model && a.model[p]) || '').trim(); if (/^[\w.\-:]{1,80}$/.test(m)) c.model[p] = m; } aiDown = { until: 0, msg: '' }; settings.save(); break; }
+    case 'setAiKey': { const p = a && a.provider, k = String((a && a.key) || '').trim(); if ((p === 'claude' || p === 'gemini') && k.length <= 400) { aiSetKey(p, k); aiDown = { until: 0, msg: '' }; } break; }
+    case 'testAi': return (async () => { const p = aiCfg().provider; try { const a = jsonFrom(await aiCall(p, AI_PROMPT, 'Translate every item of the JSON array below. Reply with ONLY a JSON array of strings, the same length and order.\n["Good morning, how are you today?"]', 300), '[', ']'); return a && typeof a[0] === 'string' ? { ok: true, sample: a[0] } : { error: AI_TEXT.format }; } catch (e) { return { error: (AI_TEXT[e.kind] || 'failed') + (e.status ? ' (HTTP ' + e.status + ')' : '') }; } })();
     case 'setSelMenu': settings.get().selMenu = !!a; settings.save(); for (const t of tabs) { try { t.view.webContents.send('qs-cfg', !!a); } catch {} } break;
     case 'setSuggestNet': settings.get().suggestNet = !!a; settings.save(); break;
     case 'recentSearches': return settings.get().suggest === false ? [] : searchOf(pf(e)).get().slice(0, 6).map(x => ({ type: 'search', text: x.q, sub: '' }));
